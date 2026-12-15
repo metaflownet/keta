@@ -1,0 +1,13 @@
+{
+  "chains": [
+    {
+      "chain": "bitcoin",
+      "name": "BTC",
+      "aliases": ["btc", "bitcoin", "xbt"],
+      "api_base": "https://mempool.space/api",
+      "tx_history_api": "https://blockchain.info/rawaddr/{address}?limit=1000&offset={offset}",
+      "explorer_address": "https://mempool.space/address/{address}",
+      "probe": "esplora"
+    }
+  ]
+}
