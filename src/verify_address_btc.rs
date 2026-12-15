@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::consensus::encode::deserialize_hex;
@@ -12,8 +13,9 @@ use crate::address::BitcoinAddressType;
 use crate::chains::Chain;
 use crate::verify_address::{Finding, Status};
 
-const MAX_HISTORY_PAGES: usize = 10;
-const HISTORY_PAGE_SIZE: usize = 1000;
+const MAX_HISTORY_PAGES: usize = 20;
+const HISTORY_PAGE_SIZE: usize = 2500;
+const HISTORY_TIME_BUDGET: Duration = Duration::from_secs(20);
 const MAX_SCRIPT_DEPTH: usize = 3;
 
 #[derive(Debug, Default, Deserialize)]
@@ -82,6 +84,16 @@ struct BlockchainInfoResponse {
 struct BlockchainInfoTx {
     #[serde(default)]
     inputs: Vec<BlockchainInfoInput>,
+    #[serde(default)]
+    out: Vec<BlockchainInfoOutput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BlockchainInfoOutput {
+    #[serde(default)]
+    addr: Option<String>,
+    #[serde(default)]
+    script: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -141,10 +153,16 @@ pub(crate) fn verify_address_btc(
 
     match classify_bitcoin_response(kind, &response) {
         BitcoinResponseAction::Spent { balance_sats } => {
-            let public_keys = fetch_spending_public_keys(agent, Chain::Bitcoin, address);
+            let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
             classify_spent_bitcoin(kind, public_keys, balance_sats)
         }
-        BitcoinResponseAction::Done(finding) => finding,
+        BitcoinResponseAction::Done(finding) => {
+            if response.tx_count() == 0 {
+                return finding;
+            }
+            let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
+            classify_unspent_bitcoin(kind, finding, public_keys)
+        }
     }
 }
 
@@ -189,6 +207,29 @@ fn classify_bitcoin_response(
     )
 }
 
+fn classify_unspent_bitcoin(
+    kind: BitcoinAddressType,
+    fallback: Finding,
+    public_keys: Result<Vec<String>, String>,
+) -> Finding {
+    match public_keys {
+        Ok(public_keys) if !public_keys.is_empty() => Finding::new(
+            Status::Vulnerable,
+            kind.label(),
+            "address has an output script that exposes a public key on-chain",
+        )
+        .with_public_keys(public_keys)
+        .with_balance(fallback.balance_sats),
+        Ok(_) => fallback,
+        Err(error) => Finding::new(
+            Status::Unknown,
+            kind.label(),
+            format!("could not inspect transaction outputs for exposed public keys: {error}"),
+        )
+        .with_balance(fallback.balance_sats),
+    }
+}
+
 fn classify_spent_bitcoin(
     kind: BitcoinAddressType,
     public_keys: Result<Vec<String>, String>,
@@ -200,9 +241,8 @@ fn classify_spent_bitcoin(
     };
 
     if kind.spend_reveals_pubkey() {
-        let mut reason = String::from(
-            "address has spent outputs, so its public key is already revealed in the spending transaction",
-        );
+        let mut reason =
+            String::from("address has spent outputs, so its public key is exposed on-chain");
         if let Some(error) = &fetch_error {
             reason.push_str(&format!("; could not retrieve public key: {error}"));
         } else if public_keys.is_empty() {
@@ -258,7 +298,7 @@ fn fetch_esplora_address(
     get_json(agent, &url)
 }
 
-fn fetch_spending_public_keys(
+fn fetch_history_public_keys(
     agent: &Agent,
     chain: Chain,
     address: &str,
@@ -269,36 +309,68 @@ fn fetch_spending_public_keys(
         .as_deref()
         .ok_or_else(|| "no transaction history API is configured for this chain".to_string())?;
 
+    let started = Instant::now();
     let mut offset = 0u64;
     let mut public_keys = Vec::new();
+    let mut complete = false;
 
     for _ in 0..MAX_HISTORY_PAGES {
+        let remaining = HISTORY_TIME_BUDGET.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+
+        eprintln!(
+            "keta: scanning transaction history ({} transactions checked)...",
+            offset
+        );
+
         let url = template
             .replace("{address}", address)
+            .replace("{limit}", &HISTORY_PAGE_SIZE.to_string())
             .replace("{offset}", &offset.to_string());
-        let response: BlockchainInfoResponse = get_json(agent, &url)?;
+        let response: BlockchainInfoResponse = get_json_with_timeout(agent, &url, Some(remaining))?;
         if response.txs.is_empty() {
+            complete = true;
             break;
         }
 
         collect_history_public_keys(&response, address, &mut public_keys);
         if !public_keys.is_empty() {
-            break;
+            return Ok(public_keys);
         }
 
         offset = offset.saturating_add(response.txs.len() as u64);
         if offset >= response.n_tx || response.txs.len() < HISTORY_PAGE_SIZE {
+            complete = true;
             break;
         }
     }
 
-    Ok(public_keys)
+    if complete {
+        Ok(public_keys)
+    } else {
+        Err("transaction history scan was incomplete (time or page limit reached)".to_string())
+    }
 }
 
 fn get_json<T: DeserializeOwned>(agent: &Agent, url: &str) -> Result<T, String> {
-    let response = agent
+    get_json_with_timeout(agent, url, None)
+}
+
+fn get_json_with_timeout<T: DeserializeOwned>(
+    agent: &Agent,
+    url: &str,
+    timeout: Option<Duration>,
+) -> Result<T, String> {
+    let mut request = agent
         .get(url)
-        .set("User-Agent", concat!("keta/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("keta/", env!("CARGO_PKG_VERSION")));
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+
+    let response = request
         .call()
         .map_err(|error| format!("request failed: {error}"))?;
 
@@ -326,6 +398,15 @@ fn collect_history_public_keys(
     public_keys: &mut Vec<String>,
 ) {
     for tx in &response.txs {
+        for output in &tx.out {
+            if output.addr.as_deref() != Some(address) {
+                continue;
+            }
+            if let Ok(script) = hex::decode(&output.script) {
+                collect_script_public_keys(&script, 0, public_keys);
+            }
+        }
+
         for input in &tx.inputs {
             let spends_address = input
                 .prev_out
@@ -461,6 +542,20 @@ mod tests {
                     }),
                     script,
                     witness,
+                }],
+                out: Vec::new(),
+            }],
+        }
+    }
+
+    fn output_response(address: &str, script: String) -> BlockchainInfoResponse {
+        BlockchainInfoResponse {
+            n_tx: 1,
+            txs: vec![BlockchainInfoTx {
+                inputs: Vec::new(),
+                out: vec![BlockchainInfoOutput {
+                    addr: Some(address.to_string()),
+                    script,
                 }],
             }],
         }
@@ -655,6 +750,54 @@ mod tests {
         keys.clear();
         collect_history_public_keys(&scriptsig_response, address, &mut keys);
         assert_eq!(keys, vec![PUBKEY_1.to_string()]);
+    }
+
+    #[test]
+    fn extracts_public_keys_from_output_scripts() {
+        let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        let p2pk_script = [push_data(&pubkey_bytes(PUBKEY_1)), vec![0xac]].concat();
+        let response = output_response(address, hex::encode(p2pk_script));
+
+        let mut keys = Vec::new();
+        collect_history_public_keys(&response, address, &mut keys);
+        assert_eq!(keys, vec![PUBKEY_1.to_string()]);
+
+        let mut other_address_keys = Vec::new();
+        collect_history_public_keys(&response, "other-address", &mut other_address_keys);
+        assert!(other_address_keys.is_empty());
+    }
+
+    #[test]
+    fn classifies_unspent_address_with_output_key() {
+        let fallback = Finding::new(
+            Status::Safe,
+            "p2pkh",
+            "address has only received funds; its public key is not revealed until it spends",
+        )
+        .with_balance(Some(500));
+
+        let exposed = classify_unspent_bitcoin(
+            BitcoinAddressType::P2pkh,
+            fallback.clone(),
+            Ok(vec![PUBKEY_1.to_string()]),
+        );
+        assert_eq!(exposed.status, Status::Vulnerable);
+        assert_eq!(exposed.public_keys, vec![PUBKEY_1.to_string()]);
+        assert_eq!(exposed.balance_sats, Some(500));
+        assert!(exposed.reason.contains("output script"));
+
+        let safe =
+            classify_unspent_bitcoin(BitcoinAddressType::P2pkh, fallback.clone(), Ok(Vec::new()));
+        assert_eq!(safe.status, Status::Safe);
+        assert!(safe.reason.contains("only received"));
+
+        let failed = classify_unspent_bitcoin(
+            BitcoinAddressType::P2pkh,
+            fallback,
+            Err("history unavailable".to_string()),
+        );
+        assert_eq!(failed.status, Status::Unknown);
+        assert!(failed.reason.contains("could not inspect"));
     }
 
     #[test]
