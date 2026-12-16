@@ -3,7 +3,6 @@ mod verify;
 
 use address::validate_bitcoin;
 use electrum_client::{Client, ConfigBuilder, ElectrumApi, Socks5Config};
-use std::any::Any;
 
 use crate::adapter::ChainAdapter;
 use crate::chains::{Chain, Protocol};
@@ -12,18 +11,6 @@ use crate::verify_address::{Finding, Status, VerifyOptions};
 pub const CHAIN: Chain = Chain::new("BTC");
 
 pub(crate) struct Bitcoin;
-
-#[derive(clap::Args, Debug, Clone, Default)]
-#[command(next_help_heading = "Bitcoin options")]
-pub(crate) struct BitcoinOptions {
-    /// Optional SOCKS5 proxy for the Electrum connection.
-    #[arg(long, value_name = "SOCKS5")]
-    pub proxy: Option<String>,
-
-    /// Skip TLS certificate validation for Electrum servers.
-    #[arg(long)]
-    pub tls_no_verify: bool,
-}
 
 impl ChainAdapter for Bitcoin {
     fn ticker(&self) -> &'static str {
@@ -34,16 +21,8 @@ impl ChainAdapter for Bitcoin {
         validate_bitcoin(address).map(|_| ())
     }
 
-    fn verify(
-        &self,
-        address: &str,
-        options: VerifyOptions<'_>,
-        chain_options: &dyn Any,
-    ) -> Finding {
-        let Some(bitcoin_options) = chain_options.downcast_ref::<BitcoinOptions>() else {
-            return Finding::new(Status::Unknown, "configuration", "missing Bitcoin options");
-        };
-        if CHAIN.config().protocol != Protocol::ElectrumJsonRpc {
+    fn verify(&self, address: &str, options: VerifyOptions<'_>) -> Finding {
+        if CHAIN.config().protocol != Some(Protocol::ElectrumJsonRpc) {
             return Finding::new(
                 Status::Unknown,
                 "configuration",
@@ -54,17 +33,15 @@ impl ChainAdapter for Bitcoin {
             Ok(kind) => kind,
             Err(error) => return Finding::new(Status::Unknown, "invalid", error),
         };
-        verify::verify_address(address, kind, options, bitcoin_options.clone())
+        verify::verify_address(address, kind, options)
     }
 }
 
-fn electrum_client(
-    options: VerifyOptions<'_>,
-    bitcoin_options: &BitcoinOptions,
-) -> Result<Client, String> {
+fn electrum_client(options: VerifyOptions<'_>) -> Result<Client, String> {
     let chain_config = CHAIN.config();
     let endpoint = options.api_url;
-    let socks5 = bitcoin_options
+    let socks5 = options
+        .transport
         .proxy
         .as_deref()
         .map(parse_socks5)
@@ -74,7 +51,7 @@ fn electrum_client(
         Some(proxy) => format!(" via SOCKS5 {}", proxy.addr),
         None => String::new(),
     };
-    let tls = if bitcoin_options.tls_no_verify || !chain_config.validate_domain {
+    let tls = if options.transport.tls_no_verify || !chain_config.validate_domain {
         ", TLS verification disabled"
     } else {
         ""
@@ -86,7 +63,7 @@ fn electrum_client(
     let mut builder = ConfigBuilder::new()
         .timeout(Some(options.timeout))
         .retry(0)
-        .validate_domain(chain_config.validate_domain && !bitcoin_options.tls_no_verify);
+        .validate_domain(chain_config.validate_domain && !options.transport.tls_no_verify);
     if let Some(proxy) = socks5 {
         builder = builder.socks5(Some(proxy));
     }

@@ -2,6 +2,7 @@ mod adapter;
 mod address;
 mod btc;
 mod chains;
+mod eth;
 mod ui;
 mod verify_address;
 
@@ -11,7 +12,7 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::chains::Chain;
-use crate::verify_address::{Finding, Status, VerifyOptions};
+use crate::verify_address::{Finding, Status, TransportOptions, VerifyOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,7 +21,7 @@ use crate::verify_address::{Finding, Status, VerifyOptions};
     about = "Checks crypto wallet addresses for exposed public keys"
 )]
 struct Cli {
-    /// Chain to use (e.g. BTC).
+    /// Chain to use (e.g. BTC or ETH).
     #[arg(long, value_name = "CHAIN", value_parser = parse_chain)]
     chain: Chain,
 
@@ -28,7 +29,7 @@ struct Cli {
     #[arg(long, value_name = "API_URL")]
     api_url: Option<String>,
 
-    /// Electrum request timeout in seconds.
+    /// API request timeout in seconds.
     #[arg(
         long,
         value_name = "SECONDS",
@@ -38,7 +39,7 @@ struct Cli {
     timeout: u64,
 
     #[command(flatten)]
-    bitcoin_options: btc::BitcoinOptions,
+    transport: TransportOptions,
 
     /// Wallet address(es) to check.
     #[arg(value_name = "ADDRESS", required = true)]
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         cli.chain,
         cli.api_url.as_deref(),
         Duration::from_secs(cli.timeout),
+        cli.transport.clone(),
     ) {
         Ok(options) => options,
         Err(error) => {
@@ -92,7 +94,7 @@ fn main() -> ExitCode {
         }
 
         ui::progress(format!("address validated as {}", chain.name()));
-        let finding = verify_address::verify_address(chain, address, options, &cli.bitcoin_options);
+        let finding = verify_address::verify_address(chain, address, options.clone());
         if finding.status == Status::Vulnerable {
             any_vulnerable = true;
         } else if finding.status == Status::Unknown {
@@ -155,6 +157,8 @@ fn public_key_label(finding: &Finding) -> String {
 
     if finding.status == Status::Safe {
         "not exposed".to_string()
+    } else if finding.status == Status::Vulnerable {
+        "exposed (not recovered)".to_string()
     } else {
         "unknown".to_string()
     }
@@ -193,11 +197,8 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(
-            cli.bitcoin_options.proxy.as_deref(),
-            Some("192.168.178.44:9100")
-        );
-        assert!(!cli.bitcoin_options.tls_no_verify);
+        assert_eq!(cli.transport.proxy.as_deref(), Some("192.168.178.44:9100"));
+        assert!(!cli.transport.tls_no_verify);
     }
 
     #[test]
@@ -255,6 +256,6 @@ mod tests {
         ])
         .unwrap();
 
-        assert!(cli.bitcoin_options.tls_no_verify);
+        assert!(cli.transport.tls_no_verify);
     }
 }
