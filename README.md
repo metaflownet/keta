@@ -8,17 +8,17 @@ If a public key is already visible on-chain, it can be used to derive the addres
 - the exposed public key, if one is found
 - the address's current balance
 
-Bitcoin uses an Electrum-compatible server. Ethereum uses a JSON-RPC endpoint. Configure an ETH endpoint in `chains.json` or pass it with `--api-url`:
+Bitcoin uses an Electrum-compatible server. Ethereum uses a Blockscout instance. Configure its base URL in `chains.json` or pass it with `--api-url`:
 
 ```json
 {
   "ETH": {
-    "api_url": "https://your-ethereum-rpc"
+    "api_url": "https://eth.blockscout.com"
   }
 }
 ```
 
-`protocol` is optional for ETH because it currently has only the Ethereum JSON-RPC adapter. The ETH endpoint must report chain ID `0x1`; other EVM networks are not accepted as ETH mainnet.
+`protocol` is optional for ETH because it currently has only the Ethereum JSON-RPC adapter. The ETH endpoint must report chain ID `0x1`; other EVM networks are not accepted as ETH mainnet. The configured Blockscout base URL serves both JSON-RPC (`/api/eth-rpc`) and REST history (`/api/v2`). The checker finds an outgoing transaction in history, then recovers its public key from the signed transaction returned by JSON-RPC.
 
 ## Install
 
@@ -87,4 +87,4 @@ Exit codes: `0` when all checked addresses are safe, `1` if any is vulnerable, `
 
 ## Limitations
 
-Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key. ETH uses `eth_getCode` and `eth_getTransactionCount`: contract accounts are reported as unknown, and the RPC check does not recover and print an ECDSA public key.
+Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key. ETH uses `eth_getCode`, `eth_getTransactionCount`, and `eth_getBalance` through JSON-RPC, plus an address-history API to locate signed outgoing transactions for public-key recovery. Contract accounts are reported as unknown.

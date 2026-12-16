@@ -1,6 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+use bitcoin::secp256k1::{Message, Secp256k1};
+use sha3::{Digest, Keccak256};
+
 use crate::verify_address::{Amount, Finding, Status, TransportOptions, VerifyOptions};
 
 pub(super) fn verify_address(address: &str, options: VerifyOptions<'_>) -> Result<Finding, String> {
@@ -20,7 +24,7 @@ pub(super) fn verify_address(address: &str, options: VerifyOptions<'_>) -> Resul
         .ok_or_else(|| "eth_getCode returned a non-string result".to_string())?
         .to_ascii_lowercase();
 
-    let finding = if is_eip7702_designator(&code) {
+    let mut finding = if is_eip7702_designator(&code) {
         Finding::new(
             Status::Vulnerable,
             "eip-7702 delegated EOA",
@@ -55,6 +59,21 @@ pub(super) fn verify_address(address: &str, options: VerifyOptions<'_>) -> Resul
         }
     };
 
+    if finding.status == Status::Vulnerable {
+        match recover_public_key(
+            &rpc,
+            address,
+        ) {
+            Ok(Some(public_key)) => finding.public_keys.push(public_key),
+            Ok(None) => finding
+                .reason
+                .push_str("; no signed outgoing transaction was found by the history API"),
+            Err(error) => finding
+                .reason
+                .push_str(&format!("; public key recovery failed: {error}")),
+        }
+    }
+
     let balance = rpc.call("eth_getBalance", serde_json::json!([address, "latest"]))?;
     let balance = balance
         .as_str()
@@ -65,6 +84,356 @@ pub(super) fn verify_address(address: &str, options: VerifyOptions<'_>) -> Resul
         value: balance,
         unit: "ETH".to_string(),
     })))
+}
+
+fn recover_public_key(
+    rpc: &JsonRpc,
+    address: &str,
+) -> Result<Option<String>, String> {
+    let history_url = format!(
+        "{}/api/v2/addresses/{}/transactions?filter=from",
+        rpc.base_url.trim_end_matches('/'),
+        address
+    );
+    let history = rpc.get(&history_url)?;
+    let items = history
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "history API response did not contain a transaction list".to_string())?;
+
+    for item in items {
+        let hash = match item.get("hash").and_then(serde_json::Value::as_str) {
+            Some(hash) => hash,
+            None => continue,
+        };
+        let transaction = rpc.call("eth_getTransactionByHash", serde_json::json!([hash]))?;
+        if let Some(public_key) = recover_transaction_public_key(&transaction, address)? {
+            return Ok(Some(public_key));
+        }
+    }
+
+    Ok(None)
+}
+
+fn recover_transaction_public_key(
+    transaction: &serde_json::Value,
+    expected_address: &str,
+) -> Result<Option<String>, String> {
+    let from = transaction
+        .get("from")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "transaction response omitted the sender address".to_string())?;
+    if !from.eq_ignore_ascii_case(expected_address) {
+        return Ok(None);
+    }
+
+    let tx_type = transaction
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(parse_hex_u64)
+        .transpose()?
+        .unwrap_or(0);
+    let (signing_hash, parity) = transaction_signing_hash(transaction, tx_type)?;
+    let mut signature = [0u8; 64];
+    copy_quantity_32(transaction, "r", &mut signature[..32])?;
+    copy_quantity_32(transaction, "s", &mut signature[32..])?;
+    let recovery_id = RecoveryId::from_i32(parity)
+        .map_err(|error| format!("invalid transaction signature parity: {error}"))?;
+    let signature = RecoverableSignature::from_compact(&signature, recovery_id)
+        .map_err(|error| format!("invalid transaction signature: {error}"))?;
+    let message = Message::from_digest_slice(&signing_hash)
+        .map_err(|error| format!("invalid transaction signing hash: {error}"))?;
+    let public_key = Secp256k1::new()
+        .recover_ecdsa(&message, &signature)
+        .map_err(|error| format!("could not recover transaction public key: {error}"))?;
+    let serialized = public_key.serialize_uncompressed();
+    let address_hash = Keccak256::digest(&serialized[1..]);
+    let recovered_address = hex::encode(&address_hash[12..]);
+    if !recovered_address.eq_ignore_ascii_case(expected_address.trim_start_matches("0x")) {
+        return Ok(None);
+    }
+
+    Ok(Some(format!("0x{}", hex::encode(&serialized[1..]))))
+}
+
+fn transaction_signing_hash(
+    transaction: &serde_json::Value,
+    tx_type: u64,
+) -> Result<([u8; 32], i32), String> {
+    let parity = if tx_type == 0 {
+        let v = parse_hex_u64(required_string(transaction, "v")?)?;
+        if v == 27 || v == 28 {
+            (v - 27) as i32
+        } else if v >= 35 {
+            ((v - 35) % 2) as i32
+        } else {
+            return Err(format!("unsupported legacy transaction v value: {v}"));
+        }
+    } else {
+        parse_hex_u64(
+            required_string(transaction, "yParity")
+                .or_else(|_| required_string(transaction, "v"))?,
+        )? as i32
+    };
+
+    let mut fields = match tx_type {
+        0 => vec![
+            tx_quantity(transaction, "nonce")?,
+            tx_quantity(transaction, "gasPrice")?,
+            tx_quantity(transaction, "gas")?,
+            tx_to(transaction)?,
+            tx_quantity(transaction, "value")?,
+            tx_data(transaction, "input")?,
+        ],
+        1 => vec![
+            tx_quantity(transaction, "chainId")?,
+            tx_quantity(transaction, "nonce")?,
+            tx_quantity(transaction, "gasPrice")?,
+            tx_quantity(transaction, "gas")?,
+            tx_to(transaction)?,
+            tx_quantity(transaction, "value")?,
+            tx_data(transaction, "input")?,
+            tx_access_list(transaction)?,
+        ],
+        2 => vec![
+            tx_quantity(transaction, "chainId")?,
+            tx_quantity(transaction, "nonce")?,
+            tx_quantity(transaction, "maxPriorityFeePerGas")?,
+            tx_quantity(transaction, "maxFeePerGas")?,
+            tx_quantity(transaction, "gas")?,
+            tx_to(transaction)?,
+            tx_quantity(transaction, "value")?,
+            tx_data(transaction, "input")?,
+            tx_access_list(transaction)?,
+        ],
+        3 => vec![
+            tx_quantity(transaction, "chainId")?,
+            tx_quantity(transaction, "nonce")?,
+            tx_quantity(transaction, "maxPriorityFeePerGas")?,
+            tx_quantity(transaction, "maxFeePerGas")?,
+            tx_quantity(transaction, "gas")?,
+            tx_to(transaction)?,
+            tx_quantity(transaction, "value")?,
+            tx_data(transaction, "input")?,
+            tx_access_list(transaction)?,
+            tx_quantity(transaction, "maxFeePerBlobGas")?,
+            tx_blob_hashes(transaction)?,
+        ],
+        4 => vec![
+            tx_quantity(transaction, "chainId")?,
+            tx_quantity(transaction, "nonce")?,
+            tx_quantity(transaction, "maxPriorityFeePerGas")?,
+            tx_quantity(transaction, "maxFeePerGas")?,
+            tx_quantity(transaction, "gas")?,
+            tx_to(transaction)?,
+            tx_quantity(transaction, "value")?,
+            tx_data(transaction, "input")?,
+            tx_access_list(transaction)?,
+            tx_authorizations(transaction)?,
+        ],
+        other => return Err(format!("unsupported Ethereum transaction type {other}")),
+    };
+
+    let encoded = if tx_type == 0 {
+        let v = parse_hex_u64(required_string(transaction, "v")?)?;
+        if v >= 35 {
+            let chain_id = (v - 35 - (v - 35) % 2) / 2;
+            fields.push(rlp_encode_bytes(&integer_bytes(chain_id)));
+            fields.push(rlp_encode_bytes(&[]));
+            fields.push(rlp_encode_bytes(&[]));
+        }
+        rlp_encode_list(&fields)
+    } else {
+        let mut envelope = vec![tx_type as u8];
+        envelope.extend(rlp_encode_list(&fields));
+        envelope
+    };
+    let digest = Keccak256::digest(encoded);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest);
+    Ok((hash, parity))
+}
+
+fn tx_quantity(transaction: &serde_json::Value, name: &str) -> Result<Vec<u8>, String> {
+    Ok(rlp_encode_bytes(&quantity_bytes(required_string(
+        transaction,
+        name,
+    )?)?))
+}
+
+fn tx_to(transaction: &serde_json::Value) -> Result<Vec<u8>, String> {
+    match transaction.get("to") {
+        None | Some(serde_json::Value::Null) => Ok(rlp_encode_bytes(&[])),
+        Some(value) => {
+            let value = value
+                .as_str()
+                .ok_or_else(|| "transaction 'to' field is not a string".to_string())?;
+            Ok(rlp_encode_bytes(&hex_data(value)?))
+        }
+    }
+}
+
+fn tx_data(transaction: &serde_json::Value, name: &str) -> Result<Vec<u8>, String> {
+    let value = required_string(transaction, name)?;
+    Ok(rlp_encode_bytes(&hex_data(value)?))
+}
+
+fn tx_access_list(transaction: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let entries = transaction
+        .get("accessList")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "transaction omitted its access list".to_string())?;
+    let mut encoded_entries = Vec::new();
+    for entry in entries {
+        let address = entry
+            .get("address")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "access-list entry omitted its address".to_string())?;
+        let storage_keys = entry
+            .get("storageKeys")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "access-list entry omitted storage keys".to_string())?;
+        let mut keys = Vec::new();
+        for key in storage_keys {
+            let key = key
+                .as_str()
+                .ok_or_else(|| "access-list storage key is not a string".to_string())?;
+            keys.push(rlp_encode_bytes(&hex_data(key)?));
+        }
+        encoded_entries.push(rlp_encode_list(&[
+            rlp_encode_bytes(&hex_data(address)?),
+            rlp_encode_list(&keys),
+        ]));
+    }
+    Ok(rlp_encode_list(&encoded_entries))
+}
+
+fn tx_blob_hashes(transaction: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let hashes = transaction
+        .get("blobVersionedHashes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "blob transaction omitted versioned hashes".to_string())?;
+    let mut encoded_hashes = Vec::new();
+    for hash in hashes {
+        let hash = hash
+            .as_str()
+            .ok_or_else(|| "blob versioned hash is not a string".to_string())?;
+        encoded_hashes.push(rlp_encode_bytes(&hex_data(hash)?));
+    }
+    Ok(rlp_encode_list(&encoded_hashes))
+}
+
+fn tx_authorizations(transaction: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let authorizations = transaction
+        .get("authorizationList")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "set-code transaction omitted its authorization list".to_string())?;
+    let mut encoded_authorizations = Vec::new();
+    for authorization in authorizations {
+        encoded_authorizations.push(rlp_encode_list(&[
+            rlp_encode_bytes(&quantity_bytes(required_string(authorization, "chainId")?)?),
+            rlp_encode_bytes(&hex_data(required_string(authorization, "address")?)?),
+            rlp_encode_bytes(&quantity_bytes(required_string(authorization, "nonce")?)?),
+            rlp_encode_bytes(&quantity_bytes(required_string(authorization, "yParity")?)?),
+            rlp_encode_bytes(&quantity_bytes(required_string(authorization, "r")?)?),
+            rlp_encode_bytes(&quantity_bytes(required_string(authorization, "s")?)?),
+        ]));
+    }
+    Ok(rlp_encode_list(&encoded_authorizations))
+}
+
+fn required_string<'a>(value: &'a serde_json::Value, name: &str) -> Result<&'a str, String> {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("transaction omitted '{name}'"))
+}
+
+fn quantity_bytes(value: &str) -> Result<Vec<u8>, String> {
+    let quantity = value
+        .strip_prefix("0x")
+        .ok_or_else(|| "hexadecimal quantity must start with 0x".to_string())?;
+    let padded;
+    let quantity = if quantity.len() % 2 == 1 {
+        padded = format!("0{quantity}");
+        padded.as_str()
+    } else {
+        quantity
+    };
+    let mut bytes =
+        hex::decode(quantity).map_err(|error| format!("invalid hexadecimal quantity: {error}"))?;
+    while bytes.first() == Some(&0) {
+        bytes.remove(0);
+    }
+    Ok(bytes)
+}
+
+fn hex_data(value: &str) -> Result<Vec<u8>, String> {
+    let value = value
+        .strip_prefix("0x")
+        .ok_or_else(|| "hexadecimal value must start with 0x".to_string())?;
+    hex::decode(value).map_err(|error| format!("invalid hexadecimal value: {error}"))
+}
+
+fn parse_hex_u64(value: &str) -> Result<u64, String> {
+    let bytes = quantity_bytes(value)?;
+    if bytes.len() > 8 {
+        return Err("hexadecimal quantity exceeds 64 bits".to_string());
+    }
+    Ok(bytes
+        .iter()
+        .fold(0u64, |number, byte| (number << 8) | u64::from(*byte)))
+}
+
+fn integer_bytes(value: u64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    bytes
+        .iter()
+        .skip_while(|byte| **byte == 0)
+        .copied()
+        .collect()
+}
+
+fn copy_quantity_32(
+    transaction: &serde_json::Value,
+    name: &str,
+    output: &mut [u8],
+) -> Result<(), String> {
+    let bytes = quantity_bytes(required_string(transaction, name)?)?;
+    if bytes.len() > output.len() {
+        return Err(format!("transaction signature field '{name}' is too long"));
+    }
+    let offset = output.len() - bytes.len();
+    output[offset..].copy_from_slice(&bytes);
+    Ok(())
+}
+
+fn rlp_encode_bytes(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        return bytes.to_vec();
+    }
+    let mut encoded = rlp_length_prefix(bytes.len(), 0x80, 0xb7);
+    encoded.extend_from_slice(bytes);
+    encoded
+}
+
+fn rlp_encode_list(encoded_items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_length: usize = encoded_items.iter().map(Vec::len).sum();
+    let mut encoded = rlp_length_prefix(payload_length, 0xc0, 0xf7);
+    for item in encoded_items {
+        encoded.extend_from_slice(item);
+    }
+    encoded
+}
+
+fn rlp_length_prefix(length: usize, short_base: u8, long_base: u8) -> Vec<u8> {
+    if length <= 55 {
+        return vec![short_base + length as u8];
+    }
+    let length_bytes = integer_bytes(length as u64);
+    let mut prefix = vec![long_base + length_bytes.len() as u8];
+    prefix.extend(length_bytes);
+    prefix
 }
 
 fn is_empty_code(code: &str) -> bool {
@@ -134,6 +503,7 @@ fn format_wei_as_eth(wei: &str) -> String {
 }
 
 struct JsonRpc {
+    base_url: String,
     endpoint: String,
     agent: ureq::Agent,
 }
@@ -164,8 +534,10 @@ impl JsonRpc {
             builder = builder.tls_config(Arc::new(tls_config));
         }
 
+        let base_url = endpoint.trim_end_matches('/').to_string();
         Ok(Self {
-            endpoint: endpoint.to_string(),
+            endpoint: format!("{base_url}/api/eth-rpc"),
+            base_url,
             agent: builder.build(),
         })
     }
@@ -193,6 +565,17 @@ impl JsonRpc {
             .get("result")
             .cloned()
             .ok_or_else(|| format!("{method} response did not contain a result"))
+    }
+
+    fn get(&self, url: &str) -> Result<serde_json::Value, String> {
+        let response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|error| format!("transaction history request failed: {error}"))?;
+        response
+            .into_json()
+            .map_err(|error| format!("transaction history API returned invalid JSON: {error}"))
     }
 }
 

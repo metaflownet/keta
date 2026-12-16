@@ -157,6 +157,8 @@ fn public_key_label(finding: &Finding) -> String {
 
     if finding.status == Status::Safe {
         "not exposed".to_string()
+    } else if finding.status == Status::Vulnerable {
+        "exposed (not recovered)".to_string()
     } else {
         "unknown".to_string()
     }
