@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn detects_eip7702_designator() {
         assert!(is_eip7702_designator(
-            "0xef010012345678901234567890123456789012345678"
+            "0xef01001234567890123456789012345678901234567890"
         ));
         assert!(!is_eip7702_designator("0xef0100"));
     }
