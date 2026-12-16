@@ -16,9 +16,19 @@ fn default_validate_domain() -> bool {
 pub struct ChainConfig {
     #[serde(skip)]
     pub name: String,
-    pub electrum_url: String,
+    pub protocol: Protocol,
+    pub api_url: String,
     #[serde(default = "default_validate_domain")]
     pub validate_domain: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    ElectrumJsonRpc,
+    BitcoinCoreJsonRpc,
+    EthereumJsonRpc,
+    EsploraRest,
 }
 
 fn registry() -> &'static [ChainConfig] {
@@ -94,7 +104,8 @@ mod tests {
     fn loads_registry_and_parses_tickers() {
         let btc: Chain = "BTC".parse().unwrap();
         assert_eq!(btc.name(), "BTC");
-        assert!(!btc.config().electrum_url.is_empty());
+        assert_eq!(btc.config().protocol, Protocol::ElectrumJsonRpc);
+        assert!(!btc.config().api_url.is_empty());
 
         for ticker in ["BTC", "btc"] {
             assert_eq!(ticker.parse::<Chain>(), Ok(btc), "{ticker}");

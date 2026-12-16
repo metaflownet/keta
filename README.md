@@ -18,22 +18,23 @@ Requires Rust and a Bitcoin Electrum server (electrs, ElectrumX, or Fulcrum).
 cargo install --path .
 ```
 
-Configure the Electrum endpoint in `chains.json`. `tcp://` and `ssl://` URLs are supported:
+Configure the chain endpoint in `chains.json`. For Bitcoin, `tcp://` and `ssl://` Electrum URLs are supported:
 
 ```json
 {
   "BTC": {
-    "electrum_url": "ssl://example.onion:50002"
+    "protocol": "electrum_json_rpc",
+    "api_url": "ssl://example.onion:50002"
   }
 }
 ```
 
-Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. Use `--electrum-url <URL>` to override the configured endpoint for one run, `--timeout <SECONDS>` to set the Electrum request timeout (default `60`), and `--tls-no-verify` for Electrum servers with self-signed certificates.
+Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. Use `--api-url <API_URL>` to override the configured API URL for one run, `--timeout <SECONDS>` to set the request timeout (default `60`), and `--tls-no-verify` for servers with self-signed certificates.
 
 ## Usage
 
 ```sh
-keta --chain <CHAIN> [--proxy <SOCKS5>] [--electrum-url <URL>] [--timeout <SECONDS>] [--tls-no-verify] <ADDRESS>...
+keta --chain <CHAIN> [--proxy <SOCKS5>] [--api-url <API_URL>] [--timeout <SECONDS>] [--tls-no-verify] <ADDRESS>...
 ```
 
 You can check one address:
@@ -48,7 +49,7 @@ Or several at once:
 keta --chain BTC 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
 ```
 
-`--chain` is required and case-insensitive (`BTC`, `btc`). Use `--proxy 192.168.1.10:9100` for `.onion` endpoints. `--electrum-url` overrides `chains.json` for that invocation.
+`--chain` is required and case-insensitive (`BTC`, `btc`). Use `--proxy 192.168.1.10:9100` for `.onion` endpoints. `--api-url` overrides `chains.json` for that invocation.
 
 ## Example
 

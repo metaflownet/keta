@@ -1,5 +1,6 @@
 {
   "BTC": {
-    "electrum_url": "ssl://electrum.blockstream.info:50002"
+    "protocol": "electrum_json_rpc",
+    "api_url": "ssl://electrum.blockstream.info:50002"
   }
 }

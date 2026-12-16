@@ -24,13 +24,9 @@ struct Cli {
     #[arg(long, value_name = "CHAIN", value_parser = parse_chain)]
     chain: Chain,
 
-    /// Optional SOCKS5 proxy for the Electrum connection.
-    #[arg(long, value_name = "SOCKS5")]
-    proxy: Option<String>,
-
-    /// Override the configured Electrum endpoint for this run.
-    #[arg(long, value_name = "URL")]
-    electrum_url: Option<String>,
+    /// Override the configured API URL for this run.
+    #[arg(long, value_name = "API_URL")]
+    api_url: Option<String>,
 
     /// Electrum request timeout in seconds.
     #[arg(
@@ -41,9 +37,8 @@ struct Cli {
     )]
     timeout: u64,
 
-    /// Skip TLS certificate validation for Electrum servers.
-    #[arg(long)]
-    tls_no_verify: bool,
+    #[command(flatten)]
+    bitcoin_options: btc::BitcoinOptions,
 
     /// Wallet address(es) to check.
     #[arg(value_name = "ADDRESS", required = true)]
@@ -66,11 +61,16 @@ fn parse_timeout(value: &str) -> Result<u64, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let options = VerifyOptions {
-        proxy: cli.proxy.as_deref(),
-        tls_no_verify: cli.tls_no_verify,
-        electrum_url: cli.electrum_url.as_deref(),
-        timeout: Duration::from_secs(cli.timeout),
+    let options = match VerifyOptions::new(
+        cli.chain,
+        cli.api_url.as_deref(),
+        Duration::from_secs(cli.timeout),
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
     };
 
     let mut any_vulnerable = false;
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
         }
 
         ui::progress(format!("address validated as {}", chain.name()));
-        let finding = verify_address::verify_address(chain, address, options);
+        let finding = verify_address::verify_address(chain, address, options, &cli.bitcoin_options);
         if finding.status == Status::Vulnerable {
             any_vulnerable = true;
         } else if finding.status == Status::Unknown {
@@ -131,7 +131,12 @@ fn print_finding(chain: Chain, address: &str, finding: &Finding) {
         ui::paint(&public_key, ui::CYAN, color)
     };
     println!("  {}: {}", label("public_key"), public_key_display);
-    println!("  {}: {}", label("funds"), funds_label(chain, finding));
+    let funds = finding
+        .balance
+        .as_ref()
+        .map(|amount| format!("{} {}", amount.value, amount.unit))
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("  {}: {}", label("funds"), funds);
     println!("  {}: {}", label("reason"), finding.reason);
 }
 
@@ -153,12 +158,6 @@ fn public_key_label(finding: &Finding) -> String {
     } else {
         "unknown".to_string()
     }
-}
-
-fn funds_label(chain: Chain, finding: &Finding) -> String {
-    adapter::find(chain)
-        .map(|adapter| adapter.funds_label(finding))
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn print_invalid(chain: Option<Chain>, address: &str, reason: &str) {
@@ -194,23 +193,26 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(cli.proxy.as_deref(), Some("192.168.178.44:9100"));
-        assert!(!cli.tls_no_verify);
+        assert_eq!(
+            cli.bitcoin_options.proxy.as_deref(),
+            Some("192.168.178.44:9100")
+        );
+        assert!(!cli.bitcoin_options.tls_no_verify);
     }
 
     #[test]
-    fn parses_electrum_url_cli_option() {
+    fn parses_api_url_cli_option() {
         let cli = Cli::try_parse_from([
             "keta",
             "--chain",
             "BTC",
-            "--electrum-url",
+            "--api-url",
             "ssl://example.com:50002",
             "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
         ])
         .unwrap();
 
-        assert_eq!(cli.electrum_url.as_deref(), Some("ssl://example.com:50002"));
+        assert_eq!(cli.api_url.as_deref(), Some("ssl://example.com:50002"));
     }
 
     #[test]
@@ -253,6 +255,6 @@ mod tests {
         ])
         .unwrap();
 
-        assert!(cli.tls_no_verify);
+        assert!(cli.bitcoin_options.tls_no_verify);
     }
 }

@@ -9,9 +9,9 @@ use bitcoin::{Address, Network, OutPoint, PublicKey, Script, ScriptBuf, Transact
 use electrum_client::{Client, ElectrumApi};
 
 use super::address::BitcoinAddressType;
-use super::electrum_client;
+use super::{electrum_client, BitcoinOptions};
 use crate::ui;
-use crate::verify_address::{Finding, Status, VerifyOptions};
+use crate::verify_address::{Amount, Finding, Status, VerifyOptions};
 
 const TRANSACTION_BATCH_SIZE: usize = 1_000;
 const HISTORY_TIME_BUDGET: Duration = Duration::from_secs(600);
@@ -36,6 +36,7 @@ pub(super) fn verify_address(
     address: &str,
     kind: BitcoinAddressType,
     options: VerifyOptions<'_>,
+    bitcoin_options: BitcoinOptions,
 ) -> Finding {
     if kind.is_always_exposed() {
         ui::progress("extracting Taproot output key");
@@ -43,7 +44,7 @@ pub(super) fn verify_address(
             .into_iter()
             .collect::<Vec<_>>();
 
-        let (balance, error) = match electrum_client(options) {
+        let (balance, error) = match electrum_client(options, &bitcoin_options) {
             Ok(client) => match fetch_balance(&client, address) {
                 Ok(balance) => (Some(balance), None),
                 Err(error) => {
@@ -59,7 +60,7 @@ pub(super) fn verify_address(
         return taproot_finding(kind, public_keys, balance, error);
     }
 
-    let client = match electrum_client(options) {
+    let client = match electrum_client(options, &bitcoin_options) {
         Ok(client) => client,
         Err(error) => {
             return Finding::new(
@@ -102,7 +103,10 @@ fn taproot_finding(
 
     Finding::new(Status::Vulnerable, kind.label(), reason)
         .with_public_keys(public_keys)
-        .with_balance(balance)
+        .with_balance(balance.map(|sats| Amount {
+            value: super::format_btc(sats),
+            unit: "BTC".to_string(),
+        }))
 }
 
 fn classify_history(kind: BitcoinAddressType, scan: HistoryScan) -> Finding {
@@ -139,7 +143,10 @@ fn classify_history(kind: BitcoinAddressType, scan: HistoryScan) -> Finding {
         Finding::new(Status::Safe, kind.label(), reason)
     };
 
-    finding.with_balance(balance)
+    finding.with_balance(balance.map(|sats| Amount {
+        value: super::format_btc(sats),
+        unit: "BTC".to_string(),
+    }))
 }
 
 fn classify_spent_bitcoin(kind: BitcoinAddressType, public_keys: Vec<String>) -> Finding {
@@ -490,7 +497,13 @@ mod tests {
         assert_eq!(finding.status, Status::Vulnerable);
         assert_eq!(finding.address_type, "p2tr");
         assert_eq!(finding.public_keys, vec![PUBKEY_1.to_string()]);
-        assert_eq!(finding.balance, Some(42));
+        assert_eq!(
+            finding.balance,
+            Some(crate::verify_address::Amount {
+                value: "0.00000042".to_string(),
+                unit: "BTC".to_string(),
+            })
+        );
 
         let failed_balance = taproot_finding(
             BitcoinAddressType::P2tr,
