@@ -25,10 +25,6 @@ struct Cli {
     #[arg(long, value_name = "CHAIN", value_parser = parse_chain)]
     chain: Chain,
 
-    /// Override the chain API/explorer base URL (default comes from chains.json).
-    #[arg(long, value_name = "URL")]
-    api: Option<String>,
-
     /// Wallet address(es) to check.
     #[arg(value_name = "ADDRESS", required = true)]
     addresses: Vec<String>,
@@ -64,7 +60,7 @@ fn main() -> ExitCode {
         }
 
         ui::progress(format!("address validated as {}", chain.name()));
-        let finding = verify_address::verify_address(chain, address, &agent, cli.api.as_deref());
+        let finding = verify_address::verify_address(chain, address, &agent);
         if finding.status == Status::Vulnerable {
             any_vulnerable = true;
         } else if finding.status == Status::Unknown {

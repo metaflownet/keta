@@ -1,6 +1,5 @@
 {
   "BTC": {
-    "api": "https://mempool.space/api",
-    "history": "https://blockchain.info/rawaddr/{address}?limit={limit}&offset={offset}"
+    "api": "https://blockchain.info"
   }
 }

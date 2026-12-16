@@ -11,7 +11,7 @@ The tool supports multiple blockchains and scans one or more wallet addresses pe
 Binary name: `keta`.
 
 ```text
-keta --chain <CHAIN> [--api <URL>] <ADDRESS>...
+keta --chain <CHAIN> <ADDRESS>...
 ```
 
 Examples:
@@ -23,7 +23,6 @@ keta --chain SOL 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU
 ```
 
 - `--chain` is required and case-insensitive (`BTC`, `btc`, etc.). It selects validation and probing for the given chain.
-- `--api` overrides the chain API base URL; the default remains defined in `chains.json`.
 - Multiple addresses may be passed; results print once per address.
 - Formats that are recognized but unsupported are errors—not treated as safe.
 
@@ -33,7 +32,7 @@ Standard Cargo project with binary `keta`:
 
 ```text
 Cargo.toml
-chains.json     Chain registry: chain -> explorer/API endpoints and URL templates
+chains.json     Chain registry: chain -> API base URL
 src/
   main.rs       CLI parsing, orchestration, output, exit codes
   adapter.rs    Chain adapter trait and registry
@@ -42,21 +41,16 @@ src/
   verify_address.rs  Shared result types and chain verification dispatch
   ui.rs         Terminal colors and progress output
   btc/
-    mod.rs      Bitcoin adapter registration and funds formatting
+    mod.rs      Bitcoin adapter registration, funds formatting, explorer URL
     address.rs  Bitcoin address validation and type classification
-    verify.rs   Bitcoin exposure checks (Esplora stats, history, pubkey extraction)
+    verify.rs   Bitcoin exposure checks (history scan, pubkey extraction)
 ```
 
 All Bitcoin-specific logic lives under `src/btc/`. Common code in `src/` dispatches through the adapter registry and does not contain coin-specific validation, verification, or display logic.
 
 ### Chain registry (`chains.json` + `src/chains.rs`)
 
-The mapping is defined in `chains.json` and loaded by `src/chains.rs`. It is keyed by ticker and each entry contains only:
-
-- `api`: Esplora API base URL
-- `history`: transaction-history API template
-
-Explorer URL construction belongs to each chain adapter. The BTC adapter derives it from `api` by trimming its `/api` suffix and adding `/address/{address}`.
+The mapping is defined in `chains.json` and loaded by `src/chains.rs`. It is keyed by ticker and each entry contains only an `api` base URL. Chain-specific endpoint paths belong to each adapter: the BTC adapter builds `${api}/rawaddr/{address}?limit=...&offset=...` for history and `${api}/address/{address}` for the explorer.
 
 The CLI never hardcodes explorer URLs. Adding a chain requires adding an entry to this registry and implementing/registering an adapter in `src/adapter.rs` (with coin-specific code under `src/<chain>/`).
 
@@ -92,7 +86,7 @@ For EVM `0x` addresses, remember the same address/key may be used on multiple EV
 
 ## Data sources
 
-- UTXO chains: Esplora-compatible APIs where available (BTC: mempool.space; LTC: litecoinspace.org); address stats `spent_txo_count` determines spend history and `funded_txo_sum - spent_txo_sum` gives the balance. BTC public keys are extracted from spending inputs and address-matching output scripts using a configured history API (`blockchain.info/rawaddr`, paginated) because Esplora address history is limited to recent pages. Other UTXO chains use their configured explorer API (e.g. BlockCypher for DOGE, chain-specific APIs where available).
+- UTXO chains: BTC uses a paginated history API (`blockchain.info/rawaddr`) for `n_tx`, `final_balance`, spending inputs, address-matching output scripts, and public keys. Scans are bounded by time/page limits; incomplete scans return `unknown`. Other UTXO chains use their configured history API (e.g. BlockCypher for DOGE, chain-specific APIs where available).
 - EVM chains: JSON-RPC — `eth_getCode` and `eth_getTransactionCount`; distinguish EOAs from contracts; handle EIP-7702 delegation.
 - Solana/NEAR/Aptos/Sui etc.: chain RPC/account endpoints as defined in the registry.
 - Network calls use timeouts and return structured errors; failed lookups become `unknown`.

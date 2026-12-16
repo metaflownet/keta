@@ -13,7 +13,6 @@ pub struct ChainConfig {
     #[serde(skip)]
     pub name: String,
     pub api: String,
-    pub history: String,
 }
 
 fn registry() -> &'static [ChainConfig] {

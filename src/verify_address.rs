@@ -58,14 +58,9 @@ impl Finding {
     }
 }
 
-pub fn verify_address(
-    chain: Chain,
-    address: &str,
-    agent: &Agent,
-    api_base: Option<&str>,
-) -> Finding {
+pub fn verify_address(chain: Chain, address: &str, agent: &Agent) -> Finding {
     match adapter::find(chain) {
-        Some(adapter) => adapter.verify(address, agent, api_base),
+        Some(adapter) => adapter.verify(address, agent),
         None => Finding::new(
             Status::Unknown,
             "unsupported",
