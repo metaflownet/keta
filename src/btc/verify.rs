@@ -9,8 +9,8 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use ureq::Agent;
 
-use crate::address::BitcoinAddressType;
-use crate::chains::Chain;
+use super::address::BitcoinAddressType;
+use super::{api_base, CHAIN};
 use crate::ui;
 use crate::verify_address::{Finding, Status};
 
@@ -125,7 +125,7 @@ enum BitcoinResponseAction {
     Done(Finding),
 }
 
-pub(crate) fn verify_address_btc(
+pub(super) fn verify_address(
     address: &str,
     kind: BitcoinAddressType,
     agent: &Agent,
@@ -138,7 +138,7 @@ pub(crate) fn verify_address_btc(
             .collect::<Vec<_>>();
 
         ui::progress("fetching address stats and balance");
-        return match fetch_esplora_address(agent, Chain::Bitcoin, address, api_base) {
+        return match fetch_esplora_address(agent, address, api_base) {
             Ok(response) => {
                 ui::progress("address stats received");
                 taproot_finding(kind, public_keys, Some(response.balance_sats()), None)
@@ -148,7 +148,7 @@ pub(crate) fn verify_address_btc(
     }
 
     ui::progress("fetching address stats and balance");
-    let response = match fetch_esplora_address(agent, Chain::Bitcoin, address, api_base) {
+    let response = match fetch_esplora_address(agent, address, api_base) {
         Ok(response) => {
             ui::progress("address stats received");
             response
@@ -165,7 +165,7 @@ pub(crate) fn verify_address_btc(
     match classify_bitcoin_response(kind, &response) {
         BitcoinResponseAction::Spent { balance_sats } => {
             ui::progress("address has spent outputs; checking spending history");
-            let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
+            let public_keys = fetch_history_public_keys(agent, address);
             classify_spent_bitcoin(kind, public_keys, balance_sats)
         }
         BitcoinResponseAction::Done(finding) => {
@@ -174,7 +174,7 @@ pub(crate) fn verify_address_btc(
                 return finding;
             }
             ui::progress("address has transaction history; checking outputs and spending inputs");
-            let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
+            let public_keys = fetch_history_public_keys(agent, address);
             classify_unspent_bitcoin(kind, finding, public_keys)
         }
     }
@@ -233,14 +233,14 @@ fn classify_unspent_bitcoin(
             "address has an output script that exposes a public key on-chain",
         )
         .with_public_keys(public_keys)
-        .with_balance(fallback.balance_sats),
+        .with_balance(fallback.balance),
         Ok(_) => fallback,
         Err(error) => Finding::new(
             Status::Unknown,
             kind.label(),
             format!("could not inspect transaction outputs for exposed public keys: {error}"),
         )
-        .with_balance(fallback.balance_sats),
+        .with_balance(fallback.balance),
     }
 }
 
@@ -302,29 +302,23 @@ fn classify_spent_bitcoin(
 
 fn fetch_esplora_address(
     agent: &Agent,
-    chain: Chain,
     address: &str,
     api_base: Option<&str>,
 ) -> Result<EsploraAddressResponse, String> {
-    let url = esplora_address_url(chain, address, api_base);
+    let url = esplora_address_url(address, api_base);
     get_json(agent, &url)
 }
 
-fn esplora_address_url(chain: Chain, address: &str, api_base: Option<&str>) -> String {
-    let base = api_base.unwrap_or(&chain.config().api_base);
+fn esplora_address_url(address: &str, api_base_override: Option<&str>) -> String {
+    let base = match api_base_override {
+        Some(base) => base,
+        None => api_base(),
+    };
     format!("{}/address/{address}", base.trim_end_matches('/'))
 }
 
-fn fetch_history_public_keys(
-    agent: &Agent,
-    chain: Chain,
-    address: &str,
-) -> Result<Vec<String>, String> {
-    let template = chain
-        .config()
-        .tx_history_api
-        .as_deref()
-        .ok_or_else(|| "no transaction history API is configured for this chain".to_string())?;
+fn fetch_history_public_keys(agent: &Agent, address: &str) -> Result<Vec<String>, String> {
+    let template = &CHAIN.config().history;
 
     let started = Instant::now();
     let mut offset = 0u64;
@@ -606,7 +600,7 @@ mod tests {
         assert_eq!(finding.status, Status::Vulnerable);
         assert_eq!(finding.address_type, "p2tr");
         assert_eq!(finding.public_keys, vec![PUBKEY_1.to_string()]);
-        assert_eq!(finding.balance_sats, Some(42));
+        assert_eq!(finding.balance, Some(42));
 
         let failed_balance = taproot_finding(
             BitcoinAddressType::P2tr,
@@ -614,7 +608,7 @@ mod tests {
             None,
             Some("down".to_string()),
         );
-        assert_eq!(failed_balance.balance_sats, None);
+        assert_eq!(failed_balance.balance, None);
         assert!(failed_balance
             .reason
             .contains("balance lookup failed: down"));
@@ -701,7 +695,7 @@ mod tests {
         for (kind, public_keys, expected_status, expect_keys) in cases {
             let finding = classify_spent_bitcoin(kind, public_keys, 123);
             assert_eq!(finding.status, expected_status);
-            assert_eq!(finding.balance_sats, Some(123));
+            assert_eq!(finding.balance, Some(123));
             assert_eq!(!finding.public_keys.is_empty(), expect_keys);
         }
     }
@@ -719,17 +713,13 @@ mod tests {
     #[test]
     fn uses_default_or_overridden_esplora_api() {
         let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let default_base = Chain::Bitcoin.config().api_base.trim_end_matches('/');
+        let default_base = api_base();
         assert_eq!(
-            esplora_address_url(Chain::Bitcoin, address, None),
+            esplora_address_url(address, None),
             format!("{default_base}/address/{address}")
         );
         assert_eq!(
-            esplora_address_url(
-                Chain::Bitcoin,
-                address,
-                Some("https://example.com/esplora/")
-            ),
+            esplora_address_url(address, Some("https://example.com/esplora/")),
             format!("https://example.com/esplora/address/{address}")
         );
     }
@@ -823,7 +813,7 @@ mod tests {
         );
         assert_eq!(exposed.status, Status::Vulnerable);
         assert_eq!(exposed.public_keys, vec![PUBKEY_1.to_string()]);
-        assert_eq!(exposed.balance_sats, Some(500));
+        assert_eq!(exposed.balance, Some(500));
         assert!(exposed.reason.contains("output script"));
 
         let safe =

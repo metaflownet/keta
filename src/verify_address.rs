@@ -2,9 +2,8 @@ use std::fmt;
 
 use ureq::Agent;
 
-use crate::address::ValidatedAddress;
-use crate::chains::{Chain, ProbeKind};
-use crate::verify_address_btc;
+use crate::adapter;
+use crate::chains::Chain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -30,7 +29,7 @@ pub struct Finding {
     pub address_type: String,
     pub reason: String,
     pub public_keys: Vec<String>,
-    pub balance_sats: Option<u64>,
+    pub balance: Option<u64>,
 }
 
 impl Finding {
@@ -44,7 +43,7 @@ impl Finding {
             address_type: address_type.into(),
             reason: reason.into(),
             public_keys: Vec::new(),
-            balance_sats: None,
+            balance: None,
         }
     }
 
@@ -53,8 +52,8 @@ impl Finding {
         self
     }
 
-    pub(crate) fn with_balance(mut self, balance_sats: Option<u64>) -> Self {
-        self.balance_sats = balance_sats;
+    pub(crate) fn with_balance(mut self, balance: Option<u64>) -> Self {
+        self.balance = balance;
         self
     }
 }
@@ -62,13 +61,15 @@ impl Finding {
 pub fn verify_address(
     chain: Chain,
     address: &str,
-    validated: ValidatedAddress,
     agent: &Agent,
     api_base: Option<&str>,
 ) -> Finding {
-    match (chain.config().probe, chain, validated) {
-        (ProbeKind::Esplora, Chain::Bitcoin, ValidatedAddress::Bitcoin(kind)) => {
-            verify_address_btc::verify_address_btc(address, kind, agent, api_base)
-        }
+    match adapter::find(chain) {
+        Some(adapter) => adapter.verify(address, agent, api_base),
+        None => Finding::new(
+            Status::Unknown,
+            "unsupported",
+            format!("{} checks are not implemented", chain.name()),
+        ),
     }
 }

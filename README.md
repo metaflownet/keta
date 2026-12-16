@@ -21,29 +21,29 @@ cargo install --path .
 ## Usage
 
 ```sh
-keta [--chain BTC] [--api URL] <ADDRESS>...
+keta --chain <CHAIN> [--api URL] <ADDRESS>...
 ```
 
 You can check one address:
 
 ```sh
-keta bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
+keta --chain BTC bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ```
 
 Or several at once:
 
 ```sh
-keta 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
+keta --chain BTC 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
 ```
 
-`--chain` is optional. When omitted, `keta` detects the chain from the address.
+`--chain` is required and case-insensitive (`BTC`, `btc`).
 
 `--api` overrides the chain API base URL defined in `chains.json`, for example to use a self-hosted Esplora instance.
 
 ## Example
 
 ```text
-$ keta bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
+$ keta --chain BTC bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 BTC  bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
   status: vulnerable
   type:   p2wpkh
