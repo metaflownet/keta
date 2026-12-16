@@ -2,13 +2,23 @@
 
 `keta` checks whether a crypto wallet address has an exposed public key.
 
-If a public key is already visible on-chain, it can be used to derive the address's private key if the original key was generated insecurely. `keta` checks Bitcoin addresses and reports:
+If a public key is already visible on-chain, it can be used to derive the address's private key if the original key was generated insecurely. `keta` checks Bitcoin and Ethereum mainnet addresses and reports:
 
 - whether the address is **safe**, **vulnerable**, or **unknown**
 - the exposed public key, if one is found
 - the address's current balance
 
-Currently, Bitcoin is supported.
+Bitcoin uses an Electrum-compatible server. Ethereum uses a JSON-RPC endpoint. Configure an ETH endpoint in `chains.json` or pass it with `--api-url`:
+
+```json
+{
+  "ETH": {
+    "api_url": "https://your-ethereum-rpc"
+  }
+}
+```
+
+`protocol` is optional for ETH because it currently has only the Ethereum JSON-RPC adapter. The ETH endpoint must report chain ID `0x1`; other EVM networks are not accepted as ETH mainnet.
 
 ## Install
 
@@ -29,7 +39,7 @@ Configure the chain endpoint in `chains.json`. For Bitcoin, `tcp://` and `ssl://
 }
 ```
 
-Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. Use `--api-url <API_URL>` to override the configured API URL for one run, `--timeout <SECONDS>` to set the request timeout (default `60`), and `--tls-no-verify` for servers with self-signed certificates.
+Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. It applies to Bitcoin and Ethereum API requests. Use `--api-url <API_URL>` to override the configured API URL for one run, `--timeout <SECONDS>` to set the request timeout (default `60`), and `--tls-no-verify` for APIs with self-signed certificates.
 
 ## Usage
 
@@ -43,13 +53,17 @@ You can check one address:
 keta --chain BTC bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ```
 
+```sh
+keta --chain ETH --api-url https://your-ethereum-rpc 0x742d35Cc6634C0532925a3b844Bc454e4438f44e
+```
+
 Or several at once:
 
 ```sh
 keta --chain BTC 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
 ```
 
-`--chain` is required and case-insensitive (`BTC`, `btc`). Use `--proxy 192.168.1.10:9100` for `.onion` endpoints. `--api-url` overrides `chains.json` for that invocation.
+`--chain` is required and case-insensitive (`BTC`, `btc`). Use `--proxy 192.168.1.10:9100` to route requests through SOCKS5. `--api-url` overrides `chains.json` for that invocation.
 
 ## Example
 
@@ -66,11 +80,11 @@ BTC  bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ## Status
 
 - **safe**: no public key is exposed
-- **vulnerable**: a public key is exposed and shown in the output
+- **vulnerable**: a public key is exposed or the account has sent a transaction that exposed its key
 - **unknown**: the check could not be completed, for example because an Electrum request failed
 
 Exit codes: `0` when all checked addresses are safe, `1` if any is vulnerable, `2` if any result is unknown or invalid.
 
 ## Limitations
 
-Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key.
+Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key. ETH uses `eth_getCode` and `eth_getTransactionCount`: contract accounts are reported as unknown, and the RPC check does not recover and print an ECDSA public key.

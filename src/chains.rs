@@ -16,7 +16,7 @@ fn default_validate_domain() -> bool {
 pub struct ChainConfig {
     #[serde(skip)]
     pub name: String,
-    pub protocol: Protocol,
+    pub protocol: Option<Protocol>,
     pub api_url: String,
     #[serde(default = "default_validate_domain")]
     pub validate_domain: bool,
@@ -104,7 +104,7 @@ mod tests {
     fn loads_registry_and_parses_tickers() {
         let btc: Chain = "BTC".parse().unwrap();
         assert_eq!(btc.name(), "BTC");
-        assert_eq!(btc.config().protocol, Protocol::ElectrumJsonRpc);
+        assert_eq!(btc.config().protocol, Some(Protocol::ElectrumJsonRpc));
         assert!(!btc.config().api_url.is_empty());
 
         for ticker in ["BTC", "btc"] {

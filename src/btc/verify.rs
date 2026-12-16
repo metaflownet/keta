@@ -9,7 +9,7 @@ use bitcoin::{Address, Network, OutPoint, PublicKey, Script, ScriptBuf, Transact
 use electrum_client::{Client, ElectrumApi};
 
 use super::address::BitcoinAddressType;
-use super::{electrum_client, BitcoinOptions};
+use super::electrum_client;
 use crate::ui;
 use crate::verify_address::{Amount, Finding, Status, VerifyOptions};
 
@@ -36,7 +36,6 @@ pub(super) fn verify_address(
     address: &str,
     kind: BitcoinAddressType,
     options: VerifyOptions<'_>,
-    bitcoin_options: BitcoinOptions,
 ) -> Finding {
     if kind.is_always_exposed() {
         ui::progress("extracting Taproot output key");
@@ -44,7 +43,7 @@ pub(super) fn verify_address(
             .into_iter()
             .collect::<Vec<_>>();
 
-        let (balance, error) = match electrum_client(options, &bitcoin_options) {
+        let (balance, error) = match electrum_client(options) {
             Ok(client) => match fetch_balance(&client, address) {
                 Ok(balance) => (Some(balance), None),
                 Err(error) => {
@@ -60,7 +59,7 @@ pub(super) fn verify_address(
         return taproot_finding(kind, public_keys, balance, error);
     }
 
-    let client = match electrum_client(options, &bitcoin_options) {
+    let client = match electrum_client(options) {
         Ok(client) => client,
         Err(error) => {
             return Finding::new(

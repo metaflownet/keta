@@ -2,5 +2,8 @@
   "BTC": {
     "protocol": "electrum_json_rpc",
     "api_url": "ssl://electrum.blockstream.info:50002"
+  },
+  "ETH": {
+    "api_url": "https://ethereum-rpc.publicnode.com"
   }
 }
