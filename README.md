@@ -21,7 +21,7 @@ cargo install --path .
 ## Usage
 
 ```sh
-keta [--chain BTC] <ADDRESS>...
+keta [--chain BTC] [--api URL] <ADDRESS>...
 ```
 
 You can check one address:
@@ -38,6 +38,8 @@ keta 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
 
 `--chain` is optional. When omitted, `keta` detects the chain from the address.
 
+`--api` overrides the chain API base URL defined in `chains.json`, for example to use a self-hosted Esplora instance.
+
 ## Example
 
 ```text
@@ -46,7 +48,7 @@ BTC  bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
   status: vulnerable
   type:   p2wpkh
   public_key: 02c52ecfd2e7211e4a3a6f3c8845579a475c9fd77b2b65014a0cd30869d4dae6ea
-  funds: 4.00357353 BTC (400357353 sats)
+  funds: 4.00357353 BTC
   reason: address has spent outputs, so its public key is already revealed in the spending transaction
   explorer: https://mempool.space/address/bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ```

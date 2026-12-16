@@ -11,6 +11,7 @@ use ureq::Agent;
 
 use crate::address::BitcoinAddressType;
 use crate::chains::Chain;
+use crate::ui;
 use crate::verify_address::{Finding, Status};
 
 const MAX_HISTORY_PAGES: usize = 20;
@@ -128,20 +129,30 @@ pub(crate) fn verify_address_btc(
     address: &str,
     kind: BitcoinAddressType,
     agent: &Agent,
+    api_base: Option<&str>,
 ) -> Finding {
     if kind.is_always_exposed() {
+        ui::progress("extracting Taproot output key");
         let public_keys = bitcoin_taproot_output_key(address)
             .into_iter()
             .collect::<Vec<_>>();
 
-        return match fetch_esplora_address(agent, Chain::Bitcoin, address) {
-            Ok(response) => taproot_finding(kind, public_keys, Some(response.balance_sats()), None),
+        ui::progress("fetching address stats and balance");
+        return match fetch_esplora_address(agent, Chain::Bitcoin, address, api_base) {
+            Ok(response) => {
+                ui::progress("address stats received");
+                taproot_finding(kind, public_keys, Some(response.balance_sats()), None)
+            }
             Err(error) => taproot_finding(kind, public_keys, None, Some(error)),
         };
     }
 
-    let response = match fetch_esplora_address(agent, Chain::Bitcoin, address) {
-        Ok(response) => response,
+    ui::progress("fetching address stats and balance");
+    let response = match fetch_esplora_address(agent, Chain::Bitcoin, address, api_base) {
+        Ok(response) => {
+            ui::progress("address stats received");
+            response
+        }
         Err(error) => {
             return Finding::new(
                 Status::Unknown,
@@ -153,13 +164,16 @@ pub(crate) fn verify_address_btc(
 
     match classify_bitcoin_response(kind, &response) {
         BitcoinResponseAction::Spent { balance_sats } => {
+            ui::progress("address has spent outputs; checking spending history");
             let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
             classify_spent_bitcoin(kind, public_keys, balance_sats)
         }
         BitcoinResponseAction::Done(finding) => {
             if response.tx_count() == 0 {
+                ui::progress("no on-chain activity found");
                 return finding;
             }
+            ui::progress("address has transaction history; checking outputs and spending inputs");
             let public_keys = fetch_history_public_keys(agent, Chain::Bitcoin, address);
             classify_unspent_bitcoin(kind, finding, public_keys)
         }
@@ -290,12 +304,15 @@ fn fetch_esplora_address(
     agent: &Agent,
     chain: Chain,
     address: &str,
+    api_base: Option<&str>,
 ) -> Result<EsploraAddressResponse, String> {
-    let url = format!(
-        "{}/address/{address}",
-        chain.config().api_base.trim_end_matches('/')
-    );
+    let url = esplora_address_url(chain, address, api_base);
     get_json(agent, &url)
+}
+
+fn esplora_address_url(chain: Chain, address: &str, api_base: Option<&str>) -> String {
+    let base = api_base.unwrap_or(&chain.config().api_base);
+    format!("{}/address/{address}", base.trim_end_matches('/'))
 }
 
 fn fetch_history_public_keys(
@@ -320,10 +337,10 @@ fn fetch_history_public_keys(
             break;
         }
 
-        eprintln!(
-            "keta: scanning transaction history ({} transactions checked)...",
+        ui::progress(format!(
+            "scanning transaction history ({} transactions checked)",
             offset
-        );
+        ));
 
         let url = template
             .replace("{address}", address)
@@ -337,6 +354,10 @@ fn fetch_history_public_keys(
 
         collect_history_public_keys(&response, address, &mut public_keys);
         if !public_keys.is_empty() {
+            ui::progress(format!(
+                "found {} public key candidate(s)",
+                public_keys.len()
+            ));
             return Ok(public_keys);
         }
 
@@ -348,6 +369,7 @@ fn fetch_history_public_keys(
     }
 
     if complete {
+        ui::progress("no public keys found in transaction history");
         Ok(public_keys)
     } else {
         Err("transaction history scan was incomplete (time or page limit reached)".to_string())
@@ -692,6 +714,24 @@ mod tests {
         response.mempool_stats.funded_txo_sum = 5_000;
         response.mempool_stats.spent_txo_sum = 1_000;
         assert_eq!(response.balance_sats(), 64_000);
+    }
+
+    #[test]
+    fn uses_default_or_overridden_esplora_api() {
+        let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        let default_base = Chain::Bitcoin.config().api_base.trim_end_matches('/');
+        assert_eq!(
+            esplora_address_url(Chain::Bitcoin, address, None),
+            format!("{default_base}/address/{address}")
+        );
+        assert_eq!(
+            esplora_address_url(
+                Chain::Bitcoin,
+                address,
+                Some("https://example.com/esplora/")
+            ),
+            format!("https://example.com/esplora/address/{address}")
+        );
     }
 
     #[test]

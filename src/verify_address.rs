@@ -64,10 +64,11 @@ pub fn verify_address(
     address: &str,
     validated: ValidatedAddress,
     agent: &Agent,
+    api_base: Option<&str>,
 ) -> Finding {
     match (chain.config().probe, chain, validated) {
         (ProbeKind::Esplora, Chain::Bitcoin, ValidatedAddress::Bitcoin(kind)) => {
-            verify_address_btc::verify_address_btc(address, kind, agent)
+            verify_address_btc::verify_address_btc(address, kind, agent, api_base)
         }
     }
 }
