@@ -1,5 +1,5 @@
 {
   "BTC": {
-    "api": "https://blockchain.info"
+    "electrum_url": "ssl://electrum.blockstream.info:50002"
   }
 }

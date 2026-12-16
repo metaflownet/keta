@@ -8,11 +8,17 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Chain(&'static str);
 
+fn default_validate_domain() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChainConfig {
     #[serde(skip)]
     pub name: String,
-    pub api: String,
+    pub electrum_url: String,
+    #[serde(default = "default_validate_domain")]
+    pub validate_domain: bool,
 }
 
 fn registry() -> &'static [ChainConfig] {
@@ -88,7 +94,7 @@ mod tests {
     fn loads_registry_and_parses_tickers() {
         let btc: Chain = "BTC".parse().unwrap();
         assert_eq!(btc.name(), "BTC");
-        assert!(!btc.config().api.is_empty());
+        assert!(!btc.config().electrum_url.is_empty());
 
         for ticker in ["BTC", "btc"] {
             assert_eq!(ticker.parse::<Chain>(), Ok(btc), "{ticker}");

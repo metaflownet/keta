@@ -1,65 +1,21 @@
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bitcoin::address::NetworkUnchecked;
-use bitcoin::consensus::encode::deserialize_hex;
+use bitcoin::consensus::deserialize;
 use bitcoin::script::Instruction;
-use bitcoin::{Address, Network, PublicKey, Script, Witness};
-use serde::de::DeserializeOwned;
-use serde::Deserialize;
-use ureq::Agent;
+use bitcoin::{Address, Network, OutPoint, PublicKey, Script, ScriptBuf, Transaction, Witness};
+use electrum_client::{Client, ElectrumApi};
 
 use super::address::BitcoinAddressType;
-use super::history_url;
+use super::electrum_client;
 use crate::ui;
-use crate::verify_address::{Finding, Status};
+use crate::verify_address::{Finding, Status, VerifyOptions};
 
-const MAX_HISTORY_PAGES: usize = 20;
-const HISTORY_PAGE_SIZE: usize = 2500;
-const HISTORY_TIME_BUDGET: Duration = Duration::from_secs(20);
+const TRANSACTION_BATCH_SIZE: usize = 1_000;
+const HISTORY_TIME_BUDGET: Duration = Duration::from_secs(600);
 const MAX_SCRIPT_DEPTH: usize = 3;
-
-#[derive(Debug, Default, Deserialize)]
-struct BlockchainInfoResponse {
-    #[serde(default)]
-    txs: Vec<BlockchainInfoTx>,
-    #[serde(default)]
-    n_tx: u64,
-    #[serde(default)]
-    final_balance: u64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct BlockchainInfoTx {
-    #[serde(default)]
-    inputs: Vec<BlockchainInfoInput>,
-    #[serde(default)]
-    out: Vec<BlockchainInfoOutput>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct BlockchainInfoOutput {
-    #[serde(default)]
-    addr: Option<String>,
-    #[serde(default)]
-    script: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct BlockchainInfoInput {
-    #[serde(default)]
-    prev_out: Option<BlockchainInfoPrevOut>,
-    #[serde(default)]
-    script: String,
-    #[serde(default)]
-    witness: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct BlockchainInfoPrevOut {
-    #[serde(default)]
-    addr: Option<String>,
-}
 
 #[derive(Debug, Default)]
 struct SpendingInput {
@@ -76,15 +32,25 @@ struct HistoryScan {
     balance: Option<u64>,
 }
 
-pub(super) fn verify_address(address: &str, kind: BitcoinAddressType, agent: &Agent) -> Finding {
+pub(super) fn verify_address(
+    address: &str,
+    kind: BitcoinAddressType,
+    options: VerifyOptions<'_>,
+) -> Finding {
     if kind.is_always_exposed() {
         ui::progress("extracting Taproot output key");
         let public_keys = bitcoin_taproot_output_key(address)
             .into_iter()
             .collect::<Vec<_>>();
 
-        let (balance, error) = match fetch_balance(agent, address) {
-            Ok(balance) => (Some(balance), None),
+        let (balance, error) = match electrum_client(options) {
+            Ok(client) => match fetch_balance(&client, address) {
+                Ok(balance) => (Some(balance), None),
+                Err(error) => {
+                    ui::progress(format!("address balance lookup failed: {error}"));
+                    (None, Some(error))
+                }
+            },
             Err(error) => {
                 ui::progress(format!("address balance lookup failed: {error}"));
                 (None, Some(error))
@@ -93,8 +59,19 @@ pub(super) fn verify_address(address: &str, kind: BitcoinAddressType, agent: &Ag
         return taproot_finding(kind, public_keys, balance, error);
     }
 
+    let client = match electrum_client(options) {
+        Ok(client) => client,
+        Err(error) => {
+            return Finding::new(
+                Status::Unknown,
+                kind.label(),
+                format!("could not inspect transaction history: {error}"),
+            )
+        }
+    };
+
     ui::progress("scanning transaction history");
-    let scan = match scan_history(agent, address) {
+    let scan = match scan_history(&client, address) {
         Ok(scan) => scan,
         Err(error) => {
             return Finding::new(
@@ -150,7 +127,7 @@ fn classify_history(kind: BitcoinAddressType, scan: HistoryScan) -> Finding {
         Finding::new(
             Status::Unknown,
             kind.label(),
-            "transaction history scan was incomplete (time or page limit reached)",
+            "transaction history scan was incomplete (time or transaction limit reached)",
         )
     } else {
         let reason = if n_tx == 0 {
@@ -201,61 +178,104 @@ fn classify_spent_bitcoin(kind: BitcoinAddressType, public_keys: Vec<String>) ->
     )
 }
 
-fn fetch_balance(agent: &Agent, address: &str) -> Result<u64, String> {
-    ui::progress("requesting address balance from history API");
-    let url = history_url(address, 1, 0);
-    let response: BlockchainInfoResponse =
-        get_json_with_timeout(agent, &url, Some(HISTORY_TIME_BUDGET))?;
+fn fetch_balance(client: &Client, address: &str) -> Result<u64, String> {
+    ui::progress("requesting address balance");
+    let script = address_script(address)?;
+    let balance = ui::with_heartbeat("still waiting for address balance response", || {
+        client.script_get_balance(&script)
+    })
+    .map_err(|error| format!("balance request failed: {error}"))?;
+    let total = i128::from(balance.confirmed) + i128::from(balance.unconfirmed);
     ui::progress("address balance received");
-    Ok(response.final_balance)
+    Ok(total.max(0) as u64)
 }
 
-fn scan_history(agent: &Agent, address: &str) -> Result<HistoryScan, String> {
-    let started = Instant::now();
-    let mut offset = 0u64;
-    let mut scan = HistoryScan::default();
+fn scan_history(client: &Client, address: &str) -> Result<HistoryScan, String> {
+    let script = address_script(address)?;
 
-    for _ in 0..MAX_HISTORY_PAGES {
+    ui::progress("requesting address balance");
+    let balance = ui::with_heartbeat("still waiting for address balance response", || {
+        client.script_get_balance(&script)
+    })
+    .map_err(|error| format!("balance request failed: {error}"))?;
+    let balance = i128::from(balance.confirmed) + i128::from(balance.unconfirmed);
+    let balance = balance.max(0) as u64;
+    ui::progress("address balance received");
+
+    ui::progress("requesting transaction history");
+    let history = ui::with_heartbeat("still waiting for transaction history response", || {
+        client.script_get_history(&script)
+    })
+    .map_err(|error| format!("transaction history request failed: {error}"))?;
+    let n_tx = history.len() as u64;
+    ui::progress(format!(
+        "transaction history received ({n_tx} transaction(s))"
+    ));
+
+    let mut scan = HistoryScan {
+        n_tx,
+        balance: Some(balance),
+        ..Default::default()
+    };
+
+    if history.is_empty() {
+        ui::progress("no transaction history found");
+        scan.complete = true;
+        return Ok(scan);
+    }
+
+    let limit = history.len();
+    let mut complete = true;
+
+    let started = Instant::now();
+    let mut transactions = Vec::with_capacity(limit);
+    let txids = history
+        .iter()
+        .take(limit)
+        .map(|entry| entry.tx_hash)
+        .collect::<Vec<_>>();
+
+    let mut dots = ui::Dots::default();
+    let mut budget_reached = false;
+    for batch in txids.chunks(TRANSACTION_BATCH_SIZE) {
         let remaining = HISTORY_TIME_BUDGET.saturating_sub(started.elapsed());
         if remaining.is_zero() {
+            complete = false;
+            budget_reached = true;
             break;
         }
 
+        dots.tick();
+        let raw_transactions =
+            ui::with_heartbeat("still waiting for transaction batch response", || {
+                client.batch_transaction_get_raw(batch.iter())
+            })
+            .map_err(|error| format!("transaction batch request failed: {error}"))?;
+
+        for raw in raw_transactions {
+            let transaction: Transaction = deserialize(&raw)
+                .map_err(|error| format!("invalid transaction in batch: {error}"))?;
+            transactions.push(transaction);
+        }
+    }
+
+    drop(dots);
+    if budget_reached {
+        ui::progress("transaction history time budget reached");
+    }
+
+    if transactions.len() < limit {
+        complete = false;
+    }
+
+    scan.complete = complete;
+    scan_transactions(&transactions, script.as_script(), &mut scan);
+
+    if !scan.public_keys.is_empty() {
         ui::progress(format!(
-            "requesting history page (offset {offset}, limit {HISTORY_PAGE_SIZE}, timeout {}s)",
-            remaining.as_secs().max(1)
+            "found {} public key candidate(s)",
+            scan.public_keys.len()
         ));
-
-        let url = history_url(address, HISTORY_PAGE_SIZE, offset);
-        let response: BlockchainInfoResponse = get_json_with_timeout(agent, &url, Some(remaining))?;
-        scan.n_tx = response.n_tx;
-        scan.balance = Some(response.final_balance);
-        ui::progress(format!(
-            "history page received ({} transaction(s), {} total)",
-            response.txs.len(),
-            response.n_tx
-        ));
-
-        if response.txs.is_empty() {
-            ui::progress("no transaction history found");
-            scan.complete = true;
-            break;
-        }
-
-        scan.spent |= collect_history_public_keys(&response, address, &mut scan.public_keys);
-        if !scan.public_keys.is_empty() {
-            ui::progress(format!(
-                "found {} public key candidate(s)",
-                scan.public_keys.len()
-            ));
-            return Ok(scan);
-        }
-
-        offset = offset.saturating_add(response.txs.len() as u64);
-        if offset >= response.n_tx {
-            scan.complete = true;
-            break;
-        }
     }
 
     if scan.complete {
@@ -267,31 +287,51 @@ fn scan_history(agent: &Agent, address: &str) -> Result<HistoryScan, String> {
     Ok(scan)
 }
 
-fn get_json_with_timeout<T: DeserializeOwned>(
-    agent: &Agent,
-    url: &str,
-    timeout: Option<Duration>,
-) -> Result<T, String> {
-    let mut request = agent
-        .get(url)
-        .set("User-Agent", concat!("keta/", env!("CARGO_PKG_VERSION")));
-    if let Some(timeout) = timeout {
-        request = request.timeout(timeout);
+fn scan_transactions(transactions: &[Transaction], script: &Script, scan: &mut HistoryScan) {
+    let mut address_outputs = HashSet::new();
+
+    for transaction in transactions {
+        let txid = transaction.compute_txid();
+        for (vout, output) in transaction.output.iter().enumerate() {
+            if output.script_pubkey.as_script() != script {
+                continue;
+            }
+
+            address_outputs.insert(OutPoint {
+                txid,
+                vout: vout as u32,
+            });
+            collect_script_public_keys(output.script_pubkey.as_bytes(), 0, &mut scan.public_keys);
+        }
     }
 
-    let response = request
-        .call()
-        .map_err(|error| format!("request failed: {error}"))?;
+    for transaction in transactions {
+        for input in &transaction.input {
+            if !address_outputs.contains(&input.previous_output) {
+                continue;
+            }
 
-    response
-        .into_json::<T>()
-        .map_err(|error| format!("invalid explorer response: {error}"))
+            scan.spent = true;
+            let spending_input = SpendingInput {
+                scriptsig: hex::encode(input.script_sig.as_bytes()),
+                witness: input.witness.clone(),
+            };
+            extract_public_keys_from_input(&spending_input, &mut scan.public_keys);
+        }
+    }
+}
+
+fn address_script(address: &str) -> Result<ScriptBuf, String> {
+    let unchecked = Address::<NetworkUnchecked>::from_str(address)
+        .map_err(|error| format!("invalid Bitcoin address: {error}"))?;
+    let checked = unchecked
+        .require_network(Network::Bitcoin)
+        .map_err(|error| format!("invalid Bitcoin mainnet address: {error}"))?;
+    Ok(checked.script_pubkey())
 }
 
 fn bitcoin_taproot_output_key(address: &str) -> Option<String> {
-    let unchecked = Address::<NetworkUnchecked>::from_str(address).ok()?;
-    let checked = unchecked.require_network(Network::Bitcoin).ok()?;
-    let script = checked.script_pubkey();
+    let script = address_script(address).ok()?;
     let bytes = script.as_bytes();
 
     if bytes.len() == 34 && bytes[0] == 0x51 && bytes[1] == 0x20 {
@@ -299,52 +339,6 @@ fn bitcoin_taproot_output_key(address: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn collect_history_public_keys(
-    response: &BlockchainInfoResponse,
-    address: &str,
-    public_keys: &mut Vec<String>,
-) -> bool {
-    let mut spent = false;
-
-    for tx in &response.txs {
-        for output in &tx.out {
-            if output.addr.as_deref() != Some(address) {
-                continue;
-            }
-            if let Ok(script) = hex::decode(&output.script) {
-                collect_script_public_keys(&script, 0, public_keys);
-            }
-        }
-
-        for input in &tx.inputs {
-            let spends_address = input
-                .prev_out
-                .as_ref()
-                .and_then(|prevout| prevout.addr.as_deref())
-                == Some(address);
-
-            if !spends_address {
-                continue;
-            }
-
-            spent = true;
-            let witness = if input.witness.is_empty() {
-                Witness::default()
-            } else {
-                deserialize_hex::<Witness>(&input.witness).unwrap_or_default()
-            };
-
-            let spending_input = SpendingInput {
-                scriptsig: input.script.clone(),
-                witness,
-            };
-            extract_public_keys_from_input(&spending_input, public_keys);
-        }
-    }
-
-    spent
 }
 
 fn extract_public_keys_from_input(input: &SpendingInput, public_keys: &mut Vec<String>) {
@@ -401,7 +395,9 @@ fn push_unique(public_keys: &mut Vec<String>, public_key: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::consensus::serialize;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, Sequence, TxIn, TxOut};
 
     const PUBKEY_1: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const PUBKEY_2: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
@@ -430,49 +426,45 @@ mod tests {
         }
     }
 
-    fn witness_hex(items: &[Vec<u8>]) -> String {
-        hex::encode(serialize(&Witness::from_slice(items)))
-    }
-
     fn extract(input: &SpendingInput) -> Vec<String> {
         let mut public_keys = Vec::new();
         extract_public_keys_from_input(input, &mut public_keys);
         public_keys
     }
 
-    fn history_response(
-        prevout_address: &str,
-        script: String,
-        witness: String,
-    ) -> BlockchainInfoResponse {
-        BlockchainInfoResponse {
-            n_tx: 1,
-            txs: vec![BlockchainInfoTx {
-                inputs: vec![BlockchainInfoInput {
-                    prev_out: Some(BlockchainInfoPrevOut {
-                        addr: Some(prevout_address.to_string()),
-                    }),
-                    script,
-                    witness,
-                }],
-                out: Vec::new(),
-            }],
-            final_balance: 0,
+    fn transaction(inputs: Vec<TxIn>, outputs: Vec<TxOut>) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: inputs,
+            output: outputs,
         }
     }
 
-    fn output_response(address: &str, script: String) -> BlockchainInfoResponse {
-        BlockchainInfoResponse {
-            n_tx: 1,
-            txs: vec![BlockchainInfoTx {
-                inputs: Vec::new(),
-                out: vec![BlockchainInfoOutput {
-                    addr: Some(address.to_string()),
-                    script,
-                }],
+    fn funding_transaction(script: ScriptBuf) -> Transaction {
+        transaction(
+            Vec::new(),
+            vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: script,
             }],
-            final_balance: 0,
-        }
+        )
+    }
+
+    fn spending_transaction(
+        previous_output: OutPoint,
+        scriptsig: Vec<u8>,
+        witness_items: Vec<Vec<u8>>,
+    ) -> Transaction {
+        transaction(
+            vec![TxIn {
+                previous_output,
+                script_sig: ScriptBuf::from_bytes(scriptsig),
+                sequence: Sequence::MAX,
+                witness: Witness::from_slice(&witness_items),
+            }],
+            Vec::new(),
+        )
     }
 
     fn pubkey_bytes(hex_key: &str) -> Vec<u8> {
@@ -613,52 +605,78 @@ mod tests {
     }
 
     #[test]
-    fn parses_history_inputs() {
+    fn scans_spending_inputs_for_public_keys() {
         let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let witness_response = history_response(
-            address,
-            String::new(),
-            witness_hex(&[vec![0x30; 71], pubkey_bytes(PUBKEY_1)]),
+        let script = address_script(address).unwrap();
+        let funding = funding_transaction(script.clone());
+        let previous_output = OutPoint {
+            txid: funding.compute_txid(),
+            vout: 0,
+        };
+        let scriptsig = [push_data(&[0x30; 71]), push_data(&pubkey_bytes(PUBKEY_1))].concat();
+        let spending = spending_transaction(previous_output, scriptsig, Vec::new());
+
+        let mut scan = HistoryScan {
+            n_tx: 2,
+            balance: Some(123),
+            ..Default::default()
+        };
+        scan_transactions(&[funding, spending], script.as_script(), &mut scan);
+
+        assert!(scan.spent);
+        assert_eq!(scan.public_keys, vec![PUBKEY_1.to_string()]);
+    }
+
+    #[test]
+    fn scans_witness_inputs_for_public_keys() {
+        let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        let script = address_script(address).unwrap();
+        let funding = funding_transaction(script.clone());
+        let previous_output = OutPoint {
+            txid: funding.compute_txid(),
+            vout: 0,
+        };
+        let spending = spending_transaction(
+            previous_output,
+            Vec::new(),
+            vec![vec![0x30; 71], pubkey_bytes(PUBKEY_1)],
         );
 
-        let mut keys = Vec::new();
-        collect_history_public_keys(&witness_response, address, &mut keys);
-        assert_eq!(keys, vec![PUBKEY_1.to_string()]);
+        let mut scan = HistoryScan::default();
+        scan_transactions(&[funding, spending], script.as_script(), &mut scan);
 
-        let scriptsig = [push_data(&[0x30; 71]), push_data(&pubkey_bytes(PUBKEY_1))].concat();
-        let scriptsig_response = history_response(address, hex::encode(scriptsig), String::new());
+        assert!(scan.spent);
+        assert_eq!(scan.public_keys, vec![PUBKEY_1.to_string()]);
+    }
 
-        keys.clear();
-        collect_history_public_keys(&scriptsig_response, address, &mut keys);
-        assert_eq!(keys, vec![PUBKEY_1.to_string()]);
+    #[test]
+    fn ignores_spends_from_other_scripts() {
+        let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        let script = address_script(address).unwrap();
+        let other_script = address_script("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy").unwrap();
+        let funding = funding_transaction(other_script);
+        let previous_output = OutPoint {
+            txid: funding.compute_txid(),
+            vout: 0,
+        };
+        let spending = spending_transaction(
+            previous_output,
+            Vec::new(),
+            vec![vec![0x30; 71], pubkey_bytes(PUBKEY_1)],
+        );
+
+        let mut scan = HistoryScan::default();
+        scan_transactions(&[funding, spending], script.as_script(), &mut scan);
+
+        assert!(!scan.spent);
+        assert!(scan.public_keys.is_empty());
     }
 
     #[test]
     fn extracts_public_keys_from_output_scripts() {
-        let address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
         let p2pk_script = [push_data(&pubkey_bytes(PUBKEY_1)), vec![0xac]].concat();
-        let response = output_response(address, hex::encode(p2pk_script));
-
-        let mut keys = Vec::new();
-        collect_history_public_keys(&response, address, &mut keys);
-        assert_eq!(keys, vec![PUBKEY_1.to_string()]);
-
-        let mut other_address_keys = Vec::new();
-        collect_history_public_keys(&response, "other-address", &mut other_address_keys);
-        assert!(other_address_keys.is_empty());
-    }
-
-    #[test]
-    fn ignores_history_inputs_for_other_addresses() {
-        let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let response = history_response(
-            "other-address",
-            String::new(),
-            witness_hex(&[vec![0x30; 71], pubkey_bytes(PUBKEY_1)]),
-        );
-
-        let mut keys = Vec::new();
-        collect_history_public_keys(&response, address, &mut keys);
-        assert!(keys.is_empty());
+        let mut public_keys = Vec::new();
+        collect_script_public_keys(&p2pk_script, 0, &mut public_keys);
+        assert_eq!(public_keys, vec![PUBKEY_1.to_string()]);
     }
 }

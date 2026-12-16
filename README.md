@@ -12,16 +12,28 @@ Currently, Bitcoin is supported.
 
 ## Install
 
-Requires Rust.
+Requires Rust and a Bitcoin Electrum server (electrs, ElectrumX, or Fulcrum).
 
 ```sh
 cargo install --path .
 ```
 
+Configure the Electrum endpoint in `chains.json`. `tcp://` and `ssl://` URLs are supported:
+
+```json
+{
+  "BTC": {
+    "electrum_url": "ssl://example.onion:50002"
+  }
+}
+```
+
+Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. Use `--electrum-url <URL>` to override the configured endpoint for one run, `--timeout <SECONDS>` to set the Electrum request timeout (default `60`), and `--tls-no-verify` for Electrum servers with self-signed certificates.
+
 ## Usage
 
 ```sh
-keta --chain <CHAIN> <ADDRESS>...
+keta --chain <CHAIN> [--proxy <SOCKS5>] [--electrum-url <URL>] [--timeout <SECONDS>] [--tls-no-verify] <ADDRESS>...
 ```
 
 You can check one address:
@@ -36,7 +48,7 @@ Or several at once:
 keta --chain BTC 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa 3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy
 ```
 
-`--chain` is required and case-insensitive (`BTC`, `btc`).
+`--chain` is required and case-insensitive (`BTC`, `btc`). Use `--proxy 192.168.1.10:9100` for `.onion` endpoints. `--electrum-url` overrides `chains.json` for that invocation.
 
 ## Example
 
@@ -48,13 +60,16 @@ BTC  bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
   public_key: 02c52ecfd2e7211e4a3a6f3c8845579a475c9fd77b2b65014a0cd30869d4dae6ea
   funds: 4.00357353 BTC
   reason: address has spent outputs, so its public key is already revealed in the spending transaction
-  explorer: https://blockchain.info/address/bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ```
 
 ## Status
 
 - **safe**: no public key is exposed
 - **vulnerable**: a public key is exposed and shown in the output
-- **unknown**: the check could not be completed, for example because an explorer request failed
+- **unknown**: the check could not be completed, for example because an Electrum request failed
 
 Exit codes: `0` when all checked addresses are safe, `1` if any is vulnerable, `2` if any result is unknown or invalid.
+
+## Limitations
+
+Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key.

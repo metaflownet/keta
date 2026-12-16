@@ -1,6 +1,5 @@
 use std::fmt;
-
-use ureq::Agent;
+use std::time::Duration;
 
 use crate::adapter;
 use crate::chains::Chain;
@@ -58,9 +57,17 @@ impl Finding {
     }
 }
 
-pub fn verify_address(chain: Chain, address: &str, agent: &Agent) -> Finding {
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyOptions<'a> {
+    pub proxy: Option<&'a str>,
+    pub tls_no_verify: bool,
+    pub electrum_url: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+pub fn verify_address(chain: Chain, address: &str, options: VerifyOptions<'_>) -> Finding {
     match adapter::find(chain) {
-        Some(adapter) => adapter.verify(address, agent),
+        Some(adapter) => adapter.verify(address, options),
         None => Finding::new(
             Status::Unknown,
             "unsupported",

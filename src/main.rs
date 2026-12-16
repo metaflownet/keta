@@ -9,10 +9,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use ureq::AgentBuilder;
 
 use crate::chains::Chain;
-use crate::verify_address::{Finding, Status};
+use crate::verify_address::{Finding, Status, VerifyOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -25,6 +24,27 @@ struct Cli {
     #[arg(long, value_name = "CHAIN", value_parser = parse_chain)]
     chain: Chain,
 
+    /// Optional SOCKS5 proxy for the Electrum connection.
+    #[arg(long, value_name = "SOCKS5")]
+    proxy: Option<String>,
+
+    /// Override the configured Electrum endpoint for this run.
+    #[arg(long, value_name = "URL")]
+    electrum_url: Option<String>,
+
+    /// Electrum request timeout in seconds.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 60,
+        value_parser = parse_timeout
+    )]
+    timeout: u64,
+
+    /// Skip TLS certificate validation for Electrum servers.
+    #[arg(long)]
+    tls_no_verify: bool,
+
     /// Wallet address(es) to check.
     #[arg(value_name = "ADDRESS", required = true)]
     addresses: Vec<String>,
@@ -34,12 +54,24 @@ fn parse_chain(value: &str) -> Result<Chain, String> {
     value.parse()
 }
 
+fn parse_timeout(value: &str) -> Result<u64, String> {
+    let seconds: u64 = value
+        .parse()
+        .map_err(|_| "timeout must be a positive integer number of seconds".to_string())?;
+    if seconds == 0 {
+        return Err("timeout must be greater than 0 seconds".to_string());
+    }
+    Ok(seconds)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let agent = AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .build();
+    let options = VerifyOptions {
+        proxy: cli.proxy.as_deref(),
+        tls_no_verify: cli.tls_no_verify,
+        electrum_url: cli.electrum_url.as_deref(),
+        timeout: Duration::from_secs(cli.timeout),
+    };
 
     let mut any_vulnerable = false;
     let mut any_unknown = false;
@@ -60,7 +92,7 @@ fn main() -> ExitCode {
         }
 
         ui::progress(format!("address validated as {}", chain.name()));
-        let finding = verify_address::verify_address(chain, address, &agent);
+        let finding = verify_address::verify_address(chain, address, options);
         if finding.status == Status::Vulnerable {
             any_vulnerable = true;
         } else if finding.status == Status::Unknown {
@@ -101,10 +133,6 @@ fn print_finding(chain: Chain, address: &str, finding: &Finding) {
     println!("  {}: {}", label("public_key"), public_key_display);
     println!("  {}: {}", label("funds"), funds_label(chain, finding));
     println!("  {}: {}", label("reason"), finding.reason);
-    let explorer = adapter::find(chain)
-        .map(|adapter| adapter.explorer_url(address))
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("  {}: {}", label("explorer"), explorer);
 }
 
 fn status_color(status: Status) -> &'static str {
@@ -148,4 +176,83 @@ fn print_invalid(chain: Option<Chain>, address: &str, reason: &str) {
     println!("  {}: n/a", label("public_key"));
     println!("  {}: n/a", label("funds"));
     println!("  {}: {reason}", label("reason"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proxy_cli_option() {
+        let cli = Cli::try_parse_from([
+            "keta",
+            "--chain",
+            "BTC",
+            "--proxy",
+            "192.168.178.44:9100",
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.proxy.as_deref(), Some("192.168.178.44:9100"));
+        assert!(!cli.tls_no_verify);
+    }
+
+    #[test]
+    fn parses_electrum_url_cli_option() {
+        let cli = Cli::try_parse_from([
+            "keta",
+            "--chain",
+            "BTC",
+            "--electrum-url",
+            "ssl://example.com:50002",
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.electrum_url.as_deref(), Some("ssl://example.com:50002"));
+    }
+
+    #[test]
+    fn parses_timeout_cli_option() {
+        let cli = Cli::try_parse_from([
+            "keta",
+            "--chain",
+            "BTC",
+            "--timeout",
+            "600",
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.timeout, 600);
+    }
+
+    #[test]
+    fn rejects_zero_timeout() {
+        let result = Cli::try_parse_from([
+            "keta",
+            "--chain",
+            "BTC",
+            "--timeout",
+            "0",
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+        ]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_tls_no_verify_cli_option() {
+        let cli = Cli::try_parse_from([
+            "keta",
+            "--chain",
+            "BTC",
+            "--tls-no-verify",
+            "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+        ])
+        .unwrap();
+
+        assert!(cli.tls_no_verify);
+    }
 }
