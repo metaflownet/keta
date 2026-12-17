@@ -3,6 +3,7 @@ mod address;
 mod btc;
 mod chains;
 mod eth;
+mod transport;
 mod ui;
 mod verify_address;
 
@@ -87,14 +88,14 @@ fn main() -> ExitCode {
         let chain = cli.chain;
 
         ui::progress(format!("validating {} address", chain.name()));
-        if let Err(error) = address::validate(chain, address) {
-            print_invalid(Some(chain), address, &error);
-            any_unknown = true;
-            continue;
-        }
-
-        ui::progress(format!("address validated as {}", chain.name()));
-        let finding = verify_address::verify_address(chain, address, options.clone());
+        let finding = match address::check(chain, address, options.clone()) {
+            Ok(finding) => finding,
+            Err(error) => {
+                print_invalid(chain, address, &error);
+                any_unknown = true;
+                continue;
+            }
+        };
         if finding.status == Status::Vulnerable {
             any_vulnerable = true;
         } else if finding.status == Status::Unknown {
@@ -164,12 +165,11 @@ fn public_key_label(finding: &Finding) -> String {
     }
 }
 
-fn print_invalid(chain: Option<Chain>, address: &str, reason: &str) {
+fn print_invalid(chain: Chain, address: &str, reason: &str) {
     let color = ui::stdout_enabled();
-    let name = chain.map(|chain| chain.name()).unwrap_or("UNKNOWN");
     let label = |text: &str| ui::paint(text, ui::DIM, color);
 
-    println!("{}  {address}", ui::paint(name, ui::BOLD, color));
+    println!("{}  {address}", ui::paint(chain.name(), ui::BOLD, color));
     println!(
         "  {}: {}",
         label("status"),

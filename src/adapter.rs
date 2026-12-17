@@ -3,8 +3,7 @@ use crate::verify_address::{Finding, VerifyOptions};
 
 pub trait ChainAdapter: Sync {
     fn ticker(&self) -> &'static str;
-    fn validate(&self, address: &str) -> Result<(), String>;
-    fn verify(&self, address: &str, options: VerifyOptions<'_>) -> Finding;
+    fn check(&self, address: &str, options: VerifyOptions<'_>) -> Result<Finding, String>;
 }
 
 static ADAPTERS: &[&dyn ChainAdapter] = &[&crate::btc::Bitcoin, &crate::eth::Ethereum];

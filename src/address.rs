@@ -1,19 +1,13 @@
 use crate::chains::Chain;
+use crate::verify_address::{Finding, Status, VerifyOptions};
 
-pub fn validate(chain: Chain, address: &str) -> Result<(), String> {
-    crate::adapter::find(chain)
-        .ok_or_else(|| format!("{} address validation is not implemented", chain.name()))?
-        .validate(address)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_known_chain() {
-        let btc: Chain = "BTC".parse().unwrap();
-        assert!(validate(btc, "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh").is_ok());
-        assert!(validate(btc, "not-an-address").is_err());
+pub fn check(chain: Chain, address: &str, options: VerifyOptions<'_>) -> Result<Finding, String> {
+    match crate::adapter::find(chain) {
+        Some(adapter) => adapter.check(address, options),
+        None => Ok(Finding::new(
+            Status::Unknown,
+            "unsupported",
+            format!("{} checks are not implemented", chain.name()),
+        )),
     }
 }

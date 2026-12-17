@@ -1,5 +1,5 @@
-use bitcoin::address::NetworkUnchecked;
-use bitcoin::{Address, Network};
+use bitcoin::address::{NetworkChecked, NetworkUnchecked};
+use bitcoin::{Address, Network, ScriptBuf};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,27 +35,34 @@ impl BitcoinAddressType {
     }
 }
 
-pub fn validate_bitcoin(address: &str) -> Result<BitcoinAddressType, String> {
+pub struct ValidatedBitcoinAddress {
+    pub kind: BitcoinAddressType,
+    pub script: ScriptBuf,
+}
+
+pub fn parse_bitcoin_address(address: &str) -> Result<ValidatedBitcoinAddress, String> {
     let unchecked = Address::<NetworkUnchecked>::from_str(address)
         .map_err(|error| format!("invalid Bitcoin address: {error}"))?;
-    let checked = unchecked
+    let checked: Address<NetworkChecked> = unchecked
         .require_network(Network::Bitcoin)
         .map_err(|error| format!("invalid Bitcoin mainnet address: {error}"))?;
     let script = checked.script_pubkey();
 
-    if script.is_p2pkh() {
-        Ok(BitcoinAddressType::P2pkh)
+    let kind = if script.is_p2pkh() {
+        BitcoinAddressType::P2pkh
     } else if script.is_p2sh() {
-        Ok(BitcoinAddressType::P2sh)
+        BitcoinAddressType::P2sh
     } else if script.is_p2wpkh() {
-        Ok(BitcoinAddressType::P2wpkh)
+        BitcoinAddressType::P2wpkh
     } else if script.is_p2wsh() {
-        Ok(BitcoinAddressType::P2wsh)
+        BitcoinAddressType::P2wsh
     } else if script.is_p2tr() {
-        Ok(BitcoinAddressType::P2tr)
+        BitcoinAddressType::P2tr
     } else {
-        Err("unsupported Bitcoin address script type".to_string())
-    }
+        return Err("unsupported Bitcoin address script type".to_string());
+    };
+
+    Ok(ValidatedBitcoinAddress { kind, script })
 }
 
 #[cfg(test)]
@@ -88,7 +95,11 @@ mod tests {
         ];
 
         for (address, expected) in cases {
-            assert_eq!(validate_bitcoin(address), Ok(expected), "{address}");
+            assert_eq!(
+                parse_bitcoin_address(address).unwrap().kind,
+                expected,
+                "{address}"
+            );
         }
     }
 
@@ -101,7 +112,7 @@ mod tests {
         ];
 
         for address in cases {
-            assert!(validate_bitcoin(address).is_err(), "{address}");
+            assert!(parse_bitcoin_address(address).is_err(), "{address}");
         }
     }
 }

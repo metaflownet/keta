@@ -1,5 +1,10 @@
 mod address;
+mod history;
+mod rpc;
+mod transaction;
 mod verify;
+
+use alloy_primitives::Address;
 
 use crate::adapter::ChainAdapter;
 use crate::chains::{Chain, Protocol};
@@ -14,25 +19,23 @@ impl ChainAdapter for Ethereum {
         CHAIN.name()
     }
 
-    fn validate(&self, address: &str) -> Result<(), String> {
-        address::validate_address(address)
-    }
-
-    fn verify(&self, address: &str, options: VerifyOptions<'_>) -> Finding {
+    fn check(&self, address: &str, options: VerifyOptions<'_>) -> Result<Finding, String> {
+        let address: Address = address::parse_address(address)?;
+        crate::ui::progress("address validated as ETH");
         if matches!(
             CHAIN.config().protocol,
             Some(protocol) if protocol != Protocol::EthereumJsonRpc
         ) {
-            return Finding::new(
+            return Ok(Finding::new(
                 Status::Unknown,
                 "configuration",
                 "ETH supports only the ethereum_json_rpc protocol",
-            );
+            ));
         }
 
         match verify::verify_address(address, options) {
-            Ok(finding) => finding,
-            Err(error) => Finding::new(Status::Unknown, "account", error),
+            Ok(finding) => Ok(finding),
+            Err(error) => Ok(Finding::new(Status::Unknown, "account", error)),
         }
     }
 }

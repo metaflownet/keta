@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use clap::Args;
 
-use crate::adapter;
 use crate::chains::Chain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,16 +104,5 @@ impl<'a> VerifyOptions<'a> {
             timeout,
             transport,
         })
-    }
-}
-
-pub fn verify_address(chain: Chain, address: &str, options: VerifyOptions<'_>) -> Finding {
-    match adapter::find(chain) {
-        Some(adapter) => adapter.verify(address, options),
-        None => Finding::new(
-            Status::Unknown,
-            "unsupported",
-            format!("{} checks are not implemented", chain.name()),
-        ),
     }
 }

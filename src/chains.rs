@@ -26,9 +26,7 @@ pub struct ChainConfig {
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     ElectrumJsonRpc,
-    BitcoinCoreJsonRpc,
     EthereumJsonRpc,
-    EsploraRest,
 }
 
 fn registry() -> &'static [ChainConfig] {
