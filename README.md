@@ -8,6 +8,29 @@ If a public key is already visible on-chain, it can be used to derive the addres
 - the exposed public key, if one is found
 - the address's current balance
 
+## Install
+
+### Homebrew (macOS arm64, Linux x86_64)
+
+```sh
+brew tap metaflownet/tap
+brew trust metaflownet/tap
+brew install keta
+```
+
+### Prebuilt binaries
+
+Download the latest macOS, Linux, or Windows binary from the [releases page](https://github.com/metaflownet/keta/releases). On macOS, remove the quarantine attribute after downloading:
+
+```sh
+xattr -d com.apple.quarantine keta-vX.Y.Z-macos
+chmod +x keta-vX.Y.Z-macos
+```
+
+### From source
+
+See [Build from source](#build-from-source).
+
 ## Usage
 
 ```sh
@@ -48,15 +71,16 @@ BTC  bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh
 ```
 
 
-## Install
+## Build from source
 
-Requires Rust and a Bitcoin Electrum server (electrs, ElectrumX, or Fulcrum).
+Requires Rust.
 
 ```sh
 cargo install --path .
 ```
 
-Configure the chain endpoint in `chains.json`. For Bitcoin, `tcp://` and `ssl://` Electrum URLs are supported:
+By default, a public Electrum server and a JSON-RPC Ethereum server are configured in `chains.json`
+Use your own wither by changing `chains.json` or using command-line args (see below). For Bitcoin, `tcp://` and `ssl://` Electrum URLs are supported:
 
 ```json
 {
@@ -69,7 +93,7 @@ Configure the chain endpoint in `chains.json`. For Bitcoin, `tcp://` and `ssl://
 
 Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. It applies to Bitcoin and Ethereum API requests. Use `--api-url <API_URL>` to override the configured API URL for one run, `--timeout <SECONDS>` to set the request timeout (default `60`), and `--tls-no-verify` for APIs with self-signed certificates.
 
-## Releasing
+## Releasing (for keta maintainers)
 
 1. Bump the version in `Cargo.toml` (and `Cargo.lock`) and add a matching section to `RELEASE-NOTES.md`.
 2. Commit and merge to `main`.
@@ -95,3 +119,7 @@ Exit codes: `0` when all checked addresses are safe, `1` if any is vulnerable, `
 ## Limitations
 
 Electrum indexes history by output script. P2PK outputs that were mapped to a P2PKH address by blockchain.info are not indexed under that address by standard Electrum servers, so they are only detected if a transaction in the address's normal history also reveals the key. ETH uses `eth_getCode`, `eth_getTransactionCount`, and `eth_getBalance` through JSON-RPC, plus an address-history API to locate signed outgoing transactions for public-key recovery. Contract accounts are reported as unknown.
+
+## License
+
+MIT
