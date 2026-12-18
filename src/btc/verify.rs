@@ -1,14 +1,14 @@
 use std::collections::HashSet;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use bitcoin::address::NetworkUnchecked;
 use bitcoin::consensus::deserialize;
 use bitcoin::script::Instruction;
-use bitcoin::{Address, Network, OutPoint, PublicKey, Script, ScriptBuf, Transaction, Witness};
+#[cfg(test)]
+use bitcoin::ScriptBuf;
+use bitcoin::{OutPoint, PublicKey, Script, Transaction, Witness};
 use electrum_client::{Client, ElectrumApi};
 
-use super::address::BitcoinAddressType;
+use super::address::{BitcoinAddressType, ValidatedBitcoinAddress};
 use super::electrum_client;
 use crate::ui;
 use crate::verify_address::{Amount, Finding, Status, VerifyOptions};
@@ -18,33 +18,27 @@ const HISTORY_TIME_BUDGET: Duration = Duration::from_secs(600);
 const MAX_SCRIPT_DEPTH: usize = 3;
 
 #[derive(Debug, Default)]
-struct SpendingInput {
-    scriptsig: String,
-    witness: Witness,
-}
-
-#[derive(Debug, Default)]
 struct HistoryScan {
     public_keys: Vec<String>,
     spent: bool,
     n_tx: u64,
     complete: bool,
-    balance: Option<u64>,
+    balance: u64,
 }
 
 pub(super) fn verify_address(
-    address: &str,
-    kind: BitcoinAddressType,
+    address: ValidatedBitcoinAddress,
     options: VerifyOptions<'_>,
 ) -> Finding {
+    let ValidatedBitcoinAddress { kind, script } = address;
     if kind.is_always_exposed() {
         ui::progress("extracting Taproot output key");
-        let public_keys = bitcoin_taproot_output_key(address)
+        let public_keys = bitcoin_taproot_output_key(&script)
             .into_iter()
             .collect::<Vec<_>>();
 
         let (balance, error) = match electrum_client(options) {
-            Ok(client) => match fetch_balance(&client, address) {
+            Ok(client) => match fetch_balance(&client, &script) {
                 Ok(balance) => (Some(balance), None),
                 Err(error) => {
                     ui::progress(format!("address balance lookup failed: {error}"));
@@ -71,7 +65,7 @@ pub(super) fn verify_address(
     };
 
     ui::progress("scanning transaction history");
-    let scan = match scan_history(&client, address) {
+    let scan = match scan_history(&client, &script) {
         Ok(scan) => scan,
         Err(error) => {
             return Finding::new(
@@ -102,10 +96,7 @@ fn taproot_finding(
 
     Finding::new(Status::Vulnerable, kind.label(), reason)
         .with_public_keys(public_keys)
-        .with_balance(balance.map(|sats| Amount {
-            value: super::format_btc(sats),
-            unit: "BTC".to_string(),
-        }))
+        .with_balance(balance.map(btc_amount))
 }
 
 fn classify_history(kind: BitcoinAddressType, scan: HistoryScan) -> Finding {
@@ -142,10 +133,14 @@ fn classify_history(kind: BitcoinAddressType, scan: HistoryScan) -> Finding {
         Finding::new(Status::Safe, kind.label(), reason)
     };
 
-    finding.with_balance(balance.map(|sats| Amount {
+    finding.with_balance(Some(btc_amount(balance)))
+}
+
+fn btc_amount(sats: u64) -> Amount {
+    Amount {
         value: super::format_btc(sats),
         unit: "BTC".to_string(),
-    }))
+    }
 }
 
 fn classify_spent_bitcoin(kind: BitcoinAddressType, public_keys: Vec<String>) -> Finding {
@@ -184,11 +179,10 @@ fn classify_spent_bitcoin(kind: BitcoinAddressType, public_keys: Vec<String>) ->
     )
 }
 
-fn fetch_balance(client: &Client, address: &str) -> Result<u64, String> {
+fn fetch_balance(client: &Client, script: &Script) -> Result<u64, String> {
     ui::progress("requesting address balance");
-    let script = address_script(address)?;
     let balance = ui::with_heartbeat("still waiting for address balance response", || {
-        client.script_get_balance(&script)
+        client.script_get_balance(script)
     })
     .map_err(|error| format!("balance request failed: {error}"))?;
     let total = i128::from(balance.confirmed) + i128::from(balance.unconfirmed);
@@ -196,18 +190,8 @@ fn fetch_balance(client: &Client, address: &str) -> Result<u64, String> {
     Ok(total.max(0) as u64)
 }
 
-fn scan_history(client: &Client, address: &str) -> Result<HistoryScan, String> {
-    let script = address_script(address)?;
-
-    ui::progress("requesting address balance");
-    let balance = ui::with_heartbeat("still waiting for address balance response", || {
-        client.script_get_balance(&script)
-    })
-    .map_err(|error| format!("balance request failed: {error}"))?;
-    let balance = i128::from(balance.confirmed) + i128::from(balance.unconfirmed);
-    let balance = balance.max(0) as u64;
-    ui::progress("address balance received");
-
+fn scan_history(client: &Client, script: &Script) -> Result<HistoryScan, String> {
+    let balance = fetch_balance(client, script)?;
     ui::progress("requesting transaction history");
     let history = ui::with_heartbeat("still waiting for transaction history response", || {
         client.script_get_history(&script)
@@ -220,7 +204,7 @@ fn scan_history(client: &Client, address: &str) -> Result<HistoryScan, String> {
 
     let mut scan = HistoryScan {
         n_tx,
-        balance: Some(balance),
+        balance,
         ..Default::default()
     };
 
@@ -230,14 +214,12 @@ fn scan_history(client: &Client, address: &str) -> Result<HistoryScan, String> {
         return Ok(scan);
     }
 
-    let limit = history.len();
     let mut complete = true;
 
     let started = Instant::now();
-    let mut transactions = Vec::with_capacity(limit);
+    let mut transactions = Vec::with_capacity(history.len());
     let txids = history
         .iter()
-        .take(limit)
         .map(|entry| entry.tx_hash)
         .collect::<Vec<_>>();
 
@@ -270,12 +252,12 @@ fn scan_history(client: &Client, address: &str) -> Result<HistoryScan, String> {
         ui::progress("transaction history time budget reached");
     }
 
-    if transactions.len() < limit {
+    if transactions.len() < history.len() {
         complete = false;
     }
 
     scan.complete = complete;
-    scan_transactions(&transactions, script.as_script(), &mut scan);
+    scan_transactions(&transactions, script, &mut scan);
 
     if !scan.public_keys.is_empty() {
         ui::progress(format!(
@@ -318,26 +300,16 @@ fn scan_transactions(transactions: &[Transaction], script: &Script, scan: &mut H
             }
 
             scan.spent = true;
-            let spending_input = SpendingInput {
-                scriptsig: hex::encode(input.script_sig.as_bytes()),
-                witness: input.witness.clone(),
-            };
-            extract_public_keys_from_input(&spending_input, &mut scan.public_keys);
+            extract_public_keys_from_input(
+                &input.script_sig,
+                &input.witness,
+                &mut scan.public_keys,
+            );
         }
     }
 }
 
-fn address_script(address: &str) -> Result<ScriptBuf, String> {
-    let unchecked = Address::<NetworkUnchecked>::from_str(address)
-        .map_err(|error| format!("invalid Bitcoin address: {error}"))?;
-    let checked = unchecked
-        .require_network(Network::Bitcoin)
-        .map_err(|error| format!("invalid Bitcoin mainnet address: {error}"))?;
-    Ok(checked.script_pubkey())
-}
-
-fn bitcoin_taproot_output_key(address: &str) -> Option<String> {
-    let script = address_script(address).ok()?;
+fn bitcoin_taproot_output_key(script: &Script) -> Option<String> {
     let bytes = script.as_bytes();
 
     if bytes.len() == 34 && bytes[0] == 0x51 && bytes[1] == 0x20 {
@@ -347,12 +319,14 @@ fn bitcoin_taproot_output_key(address: &str) -> Option<String> {
     }
 }
 
-fn extract_public_keys_from_input(input: &SpendingInput, public_keys: &mut Vec<String>) {
-    if let Ok(script_sig) = hex::decode(&input.scriptsig) {
-        collect_script_public_keys(&script_sig, 0, public_keys);
-    }
+fn extract_public_keys_from_input(
+    script_sig: &Script,
+    witness: &Witness,
+    public_keys: &mut Vec<String>,
+) {
+    collect_script_public_keys(script_sig.as_bytes(), 0, public_keys);
 
-    for witness_item in input.witness.iter() {
+    for witness_item in witness.iter() {
         if let Some(public_key) = public_key_hex(witness_item) {
             push_unique(public_keys, public_key);
         } else {
@@ -401,6 +375,7 @@ fn push_unique(public_keys: &mut Vec<String>, public_key: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btc::address::parse_bitcoin_address;
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, Sequence, TxIn, TxOut};
@@ -414,7 +389,7 @@ mod tests {
             spent,
             n_tx,
             complete,
-            balance: Some(123),
+            balance: 123,
         }
     }
 
@@ -425,16 +400,16 @@ mod tests {
         script
     }
 
-    fn input(scriptsig: Vec<u8>, witness_items: Vec<Vec<u8>>) -> SpendingInput {
-        SpendingInput {
-            scriptsig: hex::encode(scriptsig),
-            witness: Witness::from_slice(&witness_items),
-        }
+    fn input(scriptsig: Vec<u8>, witness_items: Vec<Vec<u8>>) -> (ScriptBuf, Witness) {
+        (
+            ScriptBuf::from_bytes(scriptsig),
+            Witness::from_slice(&witness_items),
+        )
     }
 
-    fn extract(input: &SpendingInput) -> Vec<String> {
+    fn extract(input: &(ScriptBuf, Witness)) -> Vec<String> {
         let mut public_keys = Vec::new();
-        extract_public_keys_from_input(input, &mut public_keys);
+        extract_public_keys_from_input(&input.0, &input.1, &mut public_keys);
         public_keys
     }
 
@@ -480,7 +455,8 @@ mod tests {
     #[test]
     fn taproot_output_key_is_extracted() {
         let address = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr";
-        let key = bitcoin_taproot_output_key(address).expect("taproot output key");
+        let parsed = parse_bitcoin_address(address).unwrap();
+        let key = bitcoin_taproot_output_key(&parsed.script).expect("taproot output key");
         assert_eq!(key.len(), 64);
         assert!(key.chars().all(|character| character.is_ascii_hexdigit()));
     }
@@ -619,7 +595,7 @@ mod tests {
     #[test]
     fn scans_spending_inputs_for_public_keys() {
         let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let script = address_script(address).unwrap();
+        let script = parse_bitcoin_address(address).unwrap().script;
         let funding = funding_transaction(script.clone());
         let previous_output = OutPoint {
             txid: funding.compute_txid(),
@@ -630,7 +606,7 @@ mod tests {
 
         let mut scan = HistoryScan {
             n_tx: 2,
-            balance: Some(123),
+            balance: 123,
             ..Default::default()
         };
         scan_transactions(&[funding, spending], script.as_script(), &mut scan);
@@ -642,7 +618,7 @@ mod tests {
     #[test]
     fn scans_witness_inputs_for_public_keys() {
         let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let script = address_script(address).unwrap();
+        let script = parse_bitcoin_address(address).unwrap().script;
         let funding = funding_transaction(script.clone());
         let previous_output = OutPoint {
             txid: funding.compute_txid(),
@@ -664,8 +640,10 @@ mod tests {
     #[test]
     fn ignores_spends_from_other_scripts() {
         let address = "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
-        let script = address_script(address).unwrap();
-        let other_script = address_script("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy").unwrap();
+        let script = parse_bitcoin_address(address).unwrap().script;
+        let other_script = parse_bitcoin_address("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy")
+            .unwrap()
+            .script;
         let funding = funding_transaction(other_script);
         let previous_output = OutPoint {
             txid: funding.compute_txid(),

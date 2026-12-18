@@ -1,11 +1,12 @@
 mod address;
 mod verify;
 
-use address::validate_bitcoin;
+use address::parse_bitcoin_address;
 use electrum_client::{Client, ConfigBuilder, ElectrumApi, Socks5Config};
 
 use crate::adapter::ChainAdapter;
 use crate::chains::{Chain, Protocol};
+use crate::transport::normalize_socks5_proxy;
 use crate::verify_address::{Finding, Status, VerifyOptions};
 
 pub const CHAIN: Chain = Chain::new("BTC");
@@ -17,23 +18,17 @@ impl ChainAdapter for Bitcoin {
         CHAIN.name()
     }
 
-    fn validate(&self, address: &str) -> Result<(), String> {
-        validate_bitcoin(address).map(|_| ())
-    }
-
-    fn verify(&self, address: &str, options: VerifyOptions<'_>) -> Finding {
+    fn check(&self, address: &str, options: VerifyOptions<'_>) -> Result<Finding, String> {
+        let address = parse_bitcoin_address(address)?;
+        crate::ui::progress("address validated as BTC");
         if CHAIN.config().protocol != Some(Protocol::ElectrumJsonRpc) {
-            return Finding::new(
+            return Ok(Finding::new(
                 Status::Unknown,
                 "configuration",
                 "Bitcoin supports only the electrum_json_rpc protocol",
-            );
+            ));
         }
-        let kind = match validate_bitcoin(address) {
-            Ok(kind) => kind,
-            Err(error) => return Finding::new(Status::Unknown, "invalid", error),
-        };
-        verify::verify_address(address, kind, options)
+        Ok(verify::verify_address(address, options))
     }
 }
 
@@ -86,11 +81,10 @@ fn electrum_client(options: VerifyOptions<'_>) -> Result<Client, String> {
 }
 
 fn parse_socks5(value: &str) -> Result<Socks5Config, String> {
-    let value = value.trim();
-    let value = value
+    let proxy = normalize_socks5_proxy(value)?;
+    let value = proxy
         .strip_prefix("socks5://")
-        .or_else(|| value.strip_prefix("socks5:"))
-        .unwrap_or(value);
+        .expect("shared normalizer returns socks5 URLs");
 
     let (credentials, addr) = match value.rsplit_once('@') {
         Some((credentials, addr)) => (Some(credentials), addr),
