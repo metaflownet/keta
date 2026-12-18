@@ -7,9 +7,40 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Check tag
+    if: contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Ensure dispatched from a tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            echo "::error::Releases are done from a tag: bump the version in Cargo.toml, merge to main, create and push the matching tag (vX.Y.Z), then dispatch this workflow from the Tags tab and select that tag."
+            exit 1
+          fi
+
+      - name: Validate tag against Cargo.toml
+        id: version
+        shell: bash
+        run: |
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "v${CARGO_VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${CARGO_VERSION}."
+            exit 1
+          fi
+          echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
   test-and-build:
     name: Test and build (${{ matrix.artifact }})
     if: contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
+    needs: check
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,25 +58,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Ensure dispatched from a tag
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
-            echo "::error::Releases are done from a tag: bump the version in Cargo.toml, merge to main, create and push the matching tag (vX.Y.Z), then dispatch this workflow from the Tags tab and select that tag."
-            exit 1
-          fi
-
-      - name: Validate tag against Cargo.toml
-        id: version
-        shell: bash
-        run: |
-          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          if [ "v${CARGO_VERSION}" != "${GITHUB_REF_NAME}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${CARGO_VERSION}" >&2
-            exit 1
-          fi
-          echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.check.outputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -65,7 +79,7 @@ jobs:
   release:
     name: Publish release
     if: contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
-    needs: test-and-build
+    needs: [check, test-and-build]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -73,25 +87,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Ensure dispatched from a tag
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
-            echo "::error::Releases are done from a tag: bump the version in Cargo.toml, merge to main, create and push the matching tag (vX.Y.Z), then dispatch this workflow from the Tags tab and select that tag."
-            exit 1
-          fi
-
-      - name: Validate tag against Cargo.toml
-        id: version
-        shell: bash
-        run: |
-          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-          if [ "v${CARGO_VERSION}" != "${GITHUB_REF_NAME}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${CARGO_VERSION}" >&2
-            exit 1
-          fi
-          echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+        with:
+          ref: ${{ needs.check.outputs.tag }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -99,7 +96,7 @@ jobs:
 
       - name: Prepare release assets
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           mkdir release
           cp dist/keta-linux-x86_64/keta "release/keta-${TAG}-linux-x86_64"
@@ -111,7 +108,7 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           if [ -f RELEASE-NOTES.md ]; then
             awk -v tag="$TAG" '
