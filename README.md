@@ -2,7 +2,7 @@
 
 `keta` checks whether a BTC or ETH crypto wallet address has an exposed public key.
 
-If a public key is already visible on-chain, it can be used to derive the address's private key if the original key was generated insecurely. `keta` checks Bitcoin and Ethereum mainnet addresses and reports:
+A public key visible on-chain is what a future quantum computer running Shor's algorithm could use to derive the address's private key. `keta` checks Bitcoin and Ethereum mainnet addresses for exposed public keys and reports:
 
 - whether the address is **safe**, **vulnerable**, or **unknown**
 - the exposed public key, if one is found
