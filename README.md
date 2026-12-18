@@ -4,7 +4,7 @@
 
 A public key visible on-chain is what a future quantum computer running Shor's algorithm could use to derive the address's private key. `keta` checks Bitcoin and Ethereum mainnet addresses for exposed public keys and reports:
 
-- whether the address is **safe**, **vulnerable**, or **unknown**
+- whether the address is **safe** or **vulnerable**
 - the exposed public key, if one is found
 - the address's current balance
 
