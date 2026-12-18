@@ -69,6 +69,21 @@ Configure the chain endpoint in `chains.json`. For Bitcoin, `tcp://` and `ssl://
 
 Pass an optional SOCKS5 proxy with `--proxy`, using `host:port` or `socks5://user:password@host:port`. It applies to Bitcoin and Ethereum API requests. Use `--api-url <API_URL>` to override the configured API URL for one run, `--timeout <SECONDS>` to set the request timeout (default `60`), and `--tls-no-verify` for APIs with self-signed certificates.
 
+## Releasing
+
+1. Bump the version in `Cargo.toml` (and `Cargo.lock`) and add a matching section to `RELEASE-NOTES.md`.
+2. Commit and merge to `main`.
+3. Create and push the matching tag:
+
+   ```sh
+   git tag -s vX.Y.Z -m "keta vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+4. In GitHub, open Actions → **New release** → **Run workflow**, pick the **Tags** tab, select `vX.Y.Z`, and run it.
+
+The workflow builds Linux/macOS/Windows binaries and publishes the GitHub Release with versioned binaries, `SHA256SUMS.txt`, and the matching `RELEASE-NOTES.md` section as the description.
+
 ## Status
 
 - **safe**: no public key is exposed

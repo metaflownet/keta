@@ -9,7 +9,7 @@ env:
 jobs:
   test-and-build:
     name: Test and build (${{ matrix.artifact }})
-    if: startsWith(github.ref, 'refs/tags/') && contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
+    if: contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,8 +28,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure dispatched from a tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            echo "::error::Releases are done from a tag: bump the version in Cargo.toml, merge to main, create and push the matching tag (vX.Y.Z), then dispatch this workflow from the Tags tab and select that tag."
+            exit 1
+          fi
+
       - name: Validate tag against Cargo.toml
         id: version
+        shell: bash
         run: |
           CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           if [ "v${CARGO_VERSION}" != "${GITHUB_REF_NAME}" ]; then
@@ -55,7 +64,7 @@ jobs:
 
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/') && contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
+    if: contains(format(',{0},', vars.RELEASE_ACTOR), format(',{0},', github.actor))
     needs: test-and-build
     runs-on: ubuntu-latest
     environment: release
@@ -65,8 +74,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Ensure dispatched from a tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            echo "::error::Releases are done from a tag: bump the version in Cargo.toml, merge to main, create and push the matching tag (vX.Y.Z), then dispatch this workflow from the Tags tab and select that tag."
+            exit 1
+          fi
+
       - name: Validate tag against Cargo.toml
         id: version
+        shell: bash
         run: |
           CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           if [ "v${CARGO_VERSION}" != "${GITHUB_REF_NAME}" ]; then
