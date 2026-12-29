@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 alloy-primitives = { version = "1.8", default-features = false, features = ["std", "k256"] }
-alloy-rpc-types-eth = { version = "1.8", default-features = false, features = ["std", "serde", "k256"] }
+alloy-rpc-types-eth = { version = "2.9", default-features = false, features = ["std", "serde", "k256"] }
 bitcoin = "0.32"
 clap = { version = "4.5", features = ["derive"] }
 electrum-client = { version = "0.25", default-features = false, features = ["use-rustls-ring", "proxy"] }
